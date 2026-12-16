@@ -1,0 +1,770 @@
+(() => {
+  'use strict';
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const state = { csrf: '', config: null, user: null, dashboard: null, authMode: 'login', adLoaded: false, activeSection: 'overview', activeServer: null };
+  const DEVICE_KEY = 'zapplink_device_token';
+  function deviceToken() {
+    try {
+      let token = localStorage.getItem(DEVICE_KEY);
+      if (!token) { token = crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`; localStorage.setItem(DEVICE_KEY, token); }
+      return token;
+    } catch { return ''; }
+  }
+  const BASE_FETCH = window.fetch.bind(window);
+  window.fetch = (input, options = {}) => {
+    const url = typeof input === 'string' ? input : input?.url || '';
+    if (url.startsWith('/api/') || url.startsWith(location.origin + '/api/')) {
+      const headers = new Headers(options.headers || {});
+      const token = deviceToken();
+      if (token && !headers.has('X-Device-Token')) headers.set('X-Device-Token', token);
+      options = { ...options, headers };
+    }
+    return BASE_FETCH(input, options);
+  };
+  const authDialog = $('#auth-dialog');
+  const captchaDialog = $('#captcha-dialog');
+  const resultDialog = $('#result-dialog');
+
+  function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+  }
+  function formatMoney(value) { return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(value) || 0); }
+  function formatDate(value, time = false) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', ...(time ? { timeStyle: 'short' } : {}), timeZone: 'Asia/Jakarta' }).format(date);
+  }
+  function jakartaDate(value = new Date()) {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value);
+    const fields = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return `${fields.year}-${fields.month}-${fields.day}`;
+  }
+  function relativeDate(value) {
+    if (!value) return '—';
+    const delta = Math.ceil((new Date(value).getTime() - Date.now()) / 86400000);
+    return delta <= 0 ? 'kedaluwarsa' : `${delta} hari lagi`;
+  }
+  function toast(message, kind = '') {
+    const node = document.createElement('div');
+    node.className = `toast ${kind}`;
+    node.textContent = message;
+    $('#toast-region').append(node);
+    setTimeout(() => node.remove(), 4800);
+  }
+  async function api(url, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {});
+    headers.set('Accept', 'application/json');
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && state.csrf) headers.set('X-CSRF-Token', state.csrf);
+    let body = options.body;
+    if (body && !(body instanceof FormData) && typeof body !== 'string') {
+      headers.set('Content-Type', 'application/json');
+      body = JSON.stringify(body);
+    }
+    if (body instanceof FormData && body.has('captchaToken')) headers.set('X-Captcha-Token', body.get('captchaToken'));
+    const response = await fetch(url, { ...options, method, headers, body, credentials: 'same-origin' });
+    const contentType = response.headers.get('content-type') || '';
+    const result = contentType.includes('application/json') ? await response.json() : await response.text();
+    if (!response.ok) {
+      const apiError = new Error(typeof result === 'object' ? result.error : result || 'Permintaan tidak dapat diproses.');
+      apiError.status = response.status;
+      if (response.status === 401 && state.user) {
+        state.user = null;
+        showLanding();
+      }
+      throw apiError;
+    }
+    return result;
+  }
+
+  function applyTheme(user) {
+    const profile = user?.profile || {};
+    const root = document.documentElement;
+    const theme = profile.theme || 'light';
+    const dark = theme === 'dark' || (theme === 'system' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    root.dataset.theme = dark ? 'dark' : 'light';
+    root.dataset.accent = profile.accent || 'green';
+    root.dataset.density = profile.density || 'comfortable';
+    root.dataset.reduceMotion = profile.reduce_motion ? '1' : '0';
+  }
+  function setAdminVisibility(user) {
+    const isAdmin = user?.role === 'admin';
+    ['#admin-link', '#header-admin-link'].forEach((selector) => { const node = $(selector); if (node) node.hidden = !isAdmin; });
+  }
+
+  async function initialLoad() {
+    try {
+      const [csrf, config] = await Promise.all([api('/api/csrf'), api('/api/config')]);
+      state.csrf = csrf.token;
+      state.config = config;
+      applyPublicConfig();
+      loadPlanComparison();
+      const referralCode = new URLSearchParams(location.search).get('ref');
+      if (referralCode) {
+        await api('/api/referrals/capture', { method: 'POST', body: { code: referralCode } });
+        history.replaceState({}, '', location.pathname + location.hash);
+      }
+      await updateHealth();
+      const session = await api('/api/me');
+      state.csrf = session.csrfToken || state.csrf;
+      state.user = session.user;
+      applyTheme(state.user);
+      setAdminVisibility(state.user);
+      if (state.user) await loadDashboard();
+      else if (location.pathname === '/dashboard') openAuth('login');
+      const authError = new URLSearchParams(location.search).get('authError');
+      if (authError) toast(authError === 'discord_email' ? 'Discord tidak membagikan email terverifikasi.' : authError === 'telegram_invalid' ? 'Login Telegram tidak valid, batal, atau captcha sudah kedaluwarsa.' : authError === 'suspended' ? 'Akun ditangguhkan. Hubungi admin melalui kanal dukungan.' : 'Login Discord dibatalkan atau tidak dapat diverifikasi.', 'error');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  function applyPublicConfig() {
+    if (!state.config) return;
+    const summary = $('#free-resource-summary');
+    if (summary) summary.textContent = `${state.config.freeResources.memoryMb} MB RAM · ${state.config.freeResources.cpuPercent}% CPU`;
+    const price = $('#subscription-price');
+    if (price) price.innerHTML = `${esc(formatMoney(state.config.subscription.priceIdr))} <small>/ ${esc(state.config.subscription.days)} hari</small>`;
+  }
+
+  async function loadPlanComparison() {
+    const table = $('#plan-compare');
+    if (!table) return;
+    try {
+      const data = await api('/api/plans');
+      const free = data.free;
+      const paid = (data.plans || []).slice(0, 4);
+      const cols = [free, ...paid];
+      const gb = (mb) => (Number(mb) >= 1024 ? `${(Number(mb) / 1024).toFixed(Number(mb) % 1024 === 0 ? 0 : 1)} GB` : `${Number(mb)} MB`);
+      table.querySelector('thead tr').innerHTML = `<th>Fitur</th>${cols.map((c) => `<th>${esc(c.name)}</th>`).join('')}`;
+      const rows = [
+        ['Harga', (c) => c.priceIdr > 0 ? `${esc(formatMoney(c.priceIdr))} / ${c.durationDays}h` : 'Rp0'],
+        ['CPU', (c) => `${c.cpu}%`],
+        ['RAM', (c) => gb(c.memoryMb)],
+        ['Disk', (c) => gb(c.diskMb)],
+        ['Slot deploy', (c) => String(c.maxServers)],
+        ['Masa aktif', (c) => c.key === 'free' ? 'Selamanya' : `${c.durationDays} hari`],
+        ['Bebas iklan', (c) => c.adFree ? '<i class="fa-solid fa-check"></i> Ya' : '—']
+      ];
+      table.querySelector('tbody').innerHTML = rows.map(([label, fn]) => `<tr><td>${label}</td>${cols.map((c) => `<td>${fn(c)}</td>`).join('')}</tr>`).join('');
+      // Render kartu paket berbayar dari config
+      const grid = $('#plans-grid');
+      if (grid) {
+        const paidCard = (plan, featured) => `<article class="plan-card ${featured ? 'plan-featured' : ''}"><div class="plan-top"><span class="plan-label">PAKET ${esc(plan.name.toUpperCase())}</span><span class="plan-tag ${featured ? 'tag-dark' : ''}">${plan.adFree ? 'TANPA IKLAN' : 'BERIKLAN'}</span></div><p class="plan-price">${esc(formatMoney(plan.priceIdr))} <small>/ ${plan.durationDays} hari</small></p><p class="plan-description">${plan.maxServers} slot deploy · ${gb(plan.memoryMb)} RAM · ${plan.cpu}% CPU.</p><ul class="check-list"><li><i class="fa-solid fa-check"></i><span>${gb(plan.diskMb)} disk</span></li><li><i class="fa-solid fa-check"></i><span>${plan.maxServers} slot deploy</span></li><li><i class="fa-solid fa-check"></i><span>${plan.cpu}% CPU · ${gb(plan.memoryMb)} RAM</span></li><li><i class="fa-solid fa-check"></i><span>${plan.adFree ? 'Dashboard bebas iklan' : 'Beriklan'}</span></li></ul><button class="button button-dark button-full" data-open-auth="login">Pilih ${esc(plan.name)} <i class="fa-solid fa-arrow-right"></i></button></article>`;
+        const cards = [
+          `<article class="plan-card"><div class="plan-top"><span class="plan-label">PAKET FREE</span><span class="plan-tag">MULAI DI SINI</span></div><p class="plan-price">Rp0 <small>/ selamanya</small></p><p class="plan-description">Untuk mencoba proyek dan belajar mengelola server.</p><ul class="check-list"><li><i class="fa-solid fa-check"></i><span>${free.maxServers} slot deploy awal</span></li><li><i class="fa-solid fa-check"></i><span>${gb(free.memoryMb)} RAM · ${free.cpu}% CPU · ${gb(free.diskMb)} disk</span></li><li><i class="fa-solid fa-check"></i><span>ZapCoin, absensi, dan referral</span></li><li class="muted-item"><i class="fa-solid fa-minus"></i><span>Banner Adsterra di dashboard</span></li></ul><button class="button button-outline button-full" data-open-auth="register">Daftar gratis</button></article>`,
+          ...paid.map((plan, i) => paidCard(plan, i === 1 || (paid.length === 1)))
+        ];
+        grid.innerHTML = cards.join('');
+        grid.classList.toggle('plans-grid-many', paid.length >= 2);
+      }
+    } catch (error) { console.error('plan comparison failed:', error); }
+  }
+
+  async function updateHealth() {
+    try {
+      const data = await api('/api/health');
+      const status = data.panel === 'online' ? 'Panel terhubung' : data.panel === 'not_configured' ? 'Panel belum disambungkan' : 'Panel sedang tidak merespons';
+      const processUptime = data.processUptimeSeconds < 3600 ? `${Math.floor(data.processUptimeSeconds / 60)} menit` : `${Math.floor(data.processUptimeSeconds / 3600)} jam ${Math.floor(data.processUptimeSeconds % 3600 / 60)} menit`;
+      $('#service-status').textContent = data.panel === 'online' ? `Panel aktif · proses ${processUptime}` : status;
+      $('#hero-status').textContent = data.panel === 'online' ? 'Aktif' : 'Periksa konfigurasi';
+      $('#panel-health').textContent = data.panel === 'online' ? 'Tersedia' : data.panel === 'not_configured' ? 'Belum terhubung' : 'Perlu diperiksa';
+      $('#health-time').textContent = formatDate(data.checkedAt, true);
+      if (data.panel !== 'online') $('.status-dot', $('.announcement-bar')).classList.add('offline');
+    } catch {
+      $('#service-status').textContent = 'Status layanan belum dapat diperiksa';
+      $('#hero-status').textContent = 'Tidak tersedia';
+      $('#panel-health').textContent = 'Tidak tersedia';
+      $('.status-dot', $('.announcement-bar')).classList.add('offline');
+    }
+  }
+
+  function showLanding() {
+    $('#public-view').hidden = false;
+    $('#dashboard-view').hidden = true;
+    $('#login-open').hidden = false;
+    $('#dashboard-link').hidden = true;
+    $('#coin-dashboard-link').textContent = 'Masuk untuk mulai →';
+    setAdminVisibility(null);
+    applyTheme(null);
+  }
+
+  async function loadCaptcha(container, options = {}) {
+    const data = await api('/api/captcha');
+    container.replaceChildren();
+    if (data.mode === 'turnstile') {
+      if (!data.siteKey) throw new Error('Turnstile belum dikonfigurasi.');
+      let widget = null;
+      let tokenValue = '';
+      const render = () => {
+        container.replaceChildren();
+        const target = document.createElement('div');
+        container.append(target);
+        tokenValue = '';
+        options.onToken?.('');
+        if (window.turnstile && widget) window.turnstile.remove(widget);
+        widget = window.turnstile?.render(target, { sitekey: data.siteKey, callback: (token) => { tokenValue = token; options.onToken?.(token); }, 'expired-callback': () => { tokenValue = ''; options.onToken?.(''); } });
+      };
+      if (!window.turnstile) {
+        await new Promise((resolve, reject) => {
+          let script = $('script[data-turnstile]');
+          if (script) { script.addEventListener('load', resolve, { once: true }); setTimeout(resolve, 2500); return; }
+          script = document.createElement('script');
+          script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+          script.async = true; script.defer = true; script.dataset.turnstile = '1';
+          script.onload = resolve; script.onerror = () => reject(new Error('Turnstile tidak dapat dimuat.'));
+          document.head.append(script);
+        });
+      }
+      render();
+      return { getToken: () => tokenValue, reload: render };
+    }
+    const wrap = document.createElement('div');
+    wrap.className = 'captcha-custom';
+    const image = document.createElement('img');
+    image.src = data.image;
+    image.alt = 'Kode verifikasi';
+    const text = document.createElement('p');
+    text.className = 'captcha-question';
+    text.textContent = data.question;
+    const input = document.createElement('input');
+    input.type = 'text'; input.autocomplete = 'off'; input.inputMode = 'text'; input.maxLength = 8;
+    input.placeholder = 'Jawaban'; input.setAttribute('aria-label', 'Jawaban captcha');
+    const reload = document.createElement('button');
+    reload.type = 'button'; reload.className = 'mini-button'; reload.textContent = 'Captcha baru';
+    reload.addEventListener('click', () => loadCaptcha(container, options).then((next) => { container._captcha = next; if (options.onLoaded) options.onLoaded(next); }).catch((error) => toast(error.message, 'error')));
+    wrap.append(image, text, input, reload);
+    container.append(wrap);
+    return { getToken: () => input.value.trim(), reload: () => reload.click() };
+  }
+
+  async function setupAuthCaptcha(mode = state.authMode) {
+    const container = $(`#${mode}-captcha`);
+    if (!container) return;
+    try {
+      const instance = await loadCaptcha(container);
+      container.dataset.captchaReady = '1';
+      container._captcha = instance;
+    } catch (error) { container.textContent = error.message; }
+  }
+
+  function openAuth(mode = 'login') {
+    state.authMode = mode;
+    setAuthMode(mode);
+    if (!authDialog.open) authDialog.showModal();
+  }
+  function setAuthMode(mode) {
+    state.authMode = mode;
+    const register = mode === 'register';
+    $('#auth-title').textContent = register ? 'Buat akun Zapplink' : 'Masuk ke akun';
+    $('#login-form').hidden = register;
+    $('#register-form').hidden = !register;
+    $$('[data-auth-tab]').forEach((button) => button.classList.toggle('active', button.dataset.authTab === mode));
+    $('#telegram-widget').replaceChildren();
+    setupAuthCaptcha(mode);
+  }
+
+  function activeAuthCaptchaToken() {
+    const container = $(`#${state.authMode}-captcha`);
+    return container?._captcha?.getToken() || '';
+  }
+
+  function askCaptcha() {
+    return new Promise(async (resolve) => {
+      const container = $('#action-captcha');
+      $('#action-captcha-token').value = '';
+      const form = $('#captcha-form');
+      const submit = $('button[type="submit"]', form);
+      submit.disabled = true;
+      const onToken = (token) => { $('#action-captcha-token').value = token; submit.disabled = !token; };
+      try {
+        const challenge = await loadCaptcha(container, { onToken });
+        container._captcha = challenge;
+        if (state.config.captcha.mode !== 'turnstile') submit.disabled = false;
+      } catch (error) { toast(error.message, 'error'); resolve(null); return; }
+      if (captchaDialog.open) captchaDialog.close();
+      captchaDialog.showModal();
+      const finish = (token) => {
+        form.removeEventListener('submit', onSubmit);
+        $('[data-captcha-cancel]').removeEventListener('click', onCancel);
+        captchaDialog.removeEventListener('cancel', onCancel);
+        captchaDialog.close(); resolve(token);
+      };
+    const onSubmit = (event) => { event.preventDefault(); finish($('#action-captcha-token').value || container._captcha?.getToken() || challenge.getToken()); };
+      const onCancel = () => finish(null);
+      form.addEventListener('submit', onSubmit, { once: true });
+      $('[data-captcha-cancel]').addEventListener('click', onCancel, { once: true });
+      captchaDialog.addEventListener('cancel', onCancel, { once: true });
+    });
+  }
+
+  async function submitAuth(form, mode) {
+    const formData = new FormData(form);
+    const captchaToken = form.querySelector('.auth-captcha')?._captcha?.getToken() || '';
+    const body = Object.fromEntries(formData.entries());
+    body.captchaToken = captchaToken;
+    if (!captchaToken) return toast('Isi captcha terlebih dahulu.', 'error');
+    if (mode === 'register') {
+      const confirm = form.querySelector('input[name="passwordConfirm"]');
+      if (!confirm) return toast('Isi ulangi kata sandi terlebih dahulu.', 'error');
+      const password = form.querySelector('input[name="password"]');
+      if (password.value !== confirm.value) return toast('Konfirmasi kata sandi tidak sama.', 'error');
+      body.passwordConfirm = confirm.value;
+      body.referralCode = new URLSearchParams(location.search).get('ref') || '';
+    }
+    const button = $('button[type="submit"]', form); button.disabled = true;
+    try {
+      const result = await api(`/api/auth/${mode}`, { method: 'POST', body });
+      state.user = result.user; state.csrf = result.csrfToken || state.csrf;
+      applyTheme(state.user); setAdminVisibility(state.user);
+      authDialog.close(); toast(mode === 'register' ? 'Akun berhasil dibuat.' : 'Berhasil masuk.', 'success');
+      await loadDashboard();
+    } catch (error) {
+      toast(error.message, 'error');
+      await setupAuthCaptcha(mode);
+    } finally { button.disabled = false; }
+  }
+
+  let paymentPollTimer = null;
+  function paymentDialogHtml(result, title = 'Tagihan dibuat') {
+    const isQrisMethod = String(result.paymentMethod || 'QRIS').toUpperCase().includes('QRIS') || !result.paymentMethod;
+    const channelLabel = paymentChannels().find((c) => c.code.toLowerCase() === String(result.paymentMethod || '').toLowerCase())?.label || result.paymentName || result.paymentMethod || 'QRIS';
+    const modeLabel = result.qrMode === 'wijayapay' ? (isQrisMethod ? 'QRIS Gateway (otomatis)' : `${channelLabel} (otomatis)`) : result.qrMode === 'dynamic' ? 'QRIS Dinamis' : result.qrMode === 'static' ? 'QRIS Statis' : 'QRIS';
+    const qr = result.qrDataUrl ? `<img class="payment-qr" src="${result.qrDataUrl}" alt="QR pembayaran" width="240" height="240">` : (result.paymentMethod && !isQrisMethod ? '' : '<div class="notice">QRIS belum dikonfigurasi. Gunakan instruksi pembayaran manual.</div>');
+    const vaBox = result.vaNumber ? `<div class="credential-box va-box"><strong>${esc(channelLabel)}</strong><code class="va-number">${esc(result.vaNumber)}</code><span class="small-muted">Salin nomor lalu bayar di aplikasi/ATM bank terkait</span></div>` : '';
+    const planInfo = result.plan ? `<div class="credential-box"><strong>Paket ${esc(result.plan.name)} · ${esc(result.plan.durationDays)} hari</strong><small>${esc(result.plan.maxServers)} slot · ${esc(result.plan.memoryMb)} MB RAM · ${esc(result.plan.cpu)}% CPU · ${(result.plan.diskMb / 1024).toFixed(1)} GB disk · ${result.plan.adFree ? 'Bebas iklan' : 'Beriklan'}</small></div>` : '';
+    const total = Number(result.totalBayar || result.amountIdr || 0);
+    const fee = Number(result.fee || 0);
+    const expired = result.expiredAt ? `<p class="small-muted"><i class="fa-regular fa-clock"></i> Bayar sebelum <strong>${esc(result.expiredAt)}</strong></p>` : '';
+    const fallback = result.gatewayFallback ? `<div class="notice"><i class="fa-solid fa-circle-info"></i><div>${esc(result.gatewayFallback)}</div></div>` : '';
+    showResult(title, `<h2>Tagihan ${esc(result.id)}</h2><p>${esc(result.label)} · ${esc(formatMoney(result.amountIdr))}</p>${planInfo}${vaBox}${qr}<div class="payment-amount"><span>Total bayar</span><strong>${esc(formatRupiah(total))}</strong>${fee > 0 ? `<small>termasuk biaya layanan ${esc(formatRupiah(fee))}</small>` : ''}</div><p class="payment-mode"><span class="status-badge">${esc(modeLabel)}</span></p>${expired}${fallback}<p>${esc(result.instructions)}</p><p class="small-muted" id="payment-status-line"><i class="fa-solid fa-spinner fa-spin"></i> Menunggu pembayaran terverifikasi otomatis…</p><details class="payment-proof"><summary>Sudah bayar tapi belum terdeteksi? Kirim bukti</summary><form class="dashboard-form" id="proof-upload" data-payment-id="${esc(result.id)}"><label>Unggah bukti pembayaran<input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required></label><button class="button button-dark button-sm" type="submit">Kirim bukti</button></form></details>`);
+    startPaymentPolling(result.id);
+  }
+  function formatRupiah(value) { return `Rp${Number(value || 0).toLocaleString('id-ID')}`; }
+  function stopPaymentPolling() { if (paymentPollTimer) { clearInterval(paymentPollTimer); paymentPollTimer = null; } }
+  resultDialog.addEventListener('close', stopPaymentPolling);
+  resultDialog.addEventListener('cancel', stopPaymentPolling);
+  function startPaymentPolling(paymentId) {
+    stopPaymentPolling();
+    let attempts = 0;
+    const check = async () => {
+      attempts += 1;
+      if (attempts > 240) { stopPaymentPolling(); return; }
+      try {
+        const data = await api(`/api/payments/${encodeURIComponent(paymentId)}/status`);
+        const status = data.payment?.status;
+        const line = $('#payment-status-line');
+        if (status === 'paid') {
+          stopPaymentPolling();
+          if (line) line.innerHTML = '<i class="fa-solid fa-circle-check"></i> Pembayaran terverifikasi! Paket/upgrade sedang diterapkan…';
+          toast('Pembayaran berhasil!', 'success');
+          setTimeout(() => { if (resultDialog.open) resultDialog.close(); loadDashboard(); }, 1400);
+          return;
+        }
+        if (status === 'expired' || status === 'failed' || status === 'rejected') {
+          stopPaymentPolling();
+          if (line) line.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> Tagihan ${esc(status)}. Buat tagihan baru jika diperlukan.`;
+          return;
+        }
+        if (line && attempts % 3 === 1) line.innerHTML = `<i class="fa-solid fa-hourglass-half"></i> Menunggu pembayaran… (status: ${esc(status || 'pending')})`;
+      } catch { /* coba lagi */ }
+    };
+    check();
+    paymentPollTimer = setInterval(check, 5000);
+  }
+
+  function paymentChannels() {
+    const gw = state.config?.paymentGateways || {};
+    return Array.isArray(gw.channels) ? gw.channels : [];
+  }
+  function askPaymentMethod(kind, planLabel) {
+    const channels = paymentChannels();
+    if (!channels.length) return Promise.resolve('');
+    return new Promise((resolve) => {
+      const categories = [...new Set(channels.map((c) => c.category))];
+      const groups = categories.map((cat) => `<div class="paymethod-group"><p class="paymethod-cat">${esc(cat)}</p><div class="paymethod-grid">${channels.filter((c) => c.category === cat).map((c) => `<label class="paymethod-opt"><input type="radio" name="paymethod-choice" value="${esc(c.code)}"><span><i class="fa-solid ${esc(c.icon || 'fa-money-bill')}"></i> ${esc(c.label)}</span></label>`).join('')}</div></div>`).join('');
+      const preferred = state.config.paymentGateways.defaultMethod || 'QRIS';
+      showResult('Pilih metode pembayaran', `<h2>Bayar dengan apa?</h2><p>${esc(planLabel || 'Tagihan')} · pilih metode yang kamu inginkan. <strong>Retail (Alfamart/Indomaret) tidak tersedia.</strong></p><form id="paymethod-form" class="dashboard-form"><div class="paymethod-box">${groups}</div><button class="button button-dark button-full" type="submit"><i class="fa-solid fa-arrow-right"></i> Lanjutkan pembayaran</button></form>`);
+      const form = $('#paymethod-form');
+      const pre = form?.querySelector(`input[value="${CSS.escape(preferred)}"]`) || form?.querySelector('input');
+      if (pre) pre.checked = true;
+      const finish = (value) => { form?.removeEventListener('submit', onSubmit); resultDialog.removeEventListener('close', onClose); resolve(value); };
+      const onSubmit = (ev) => { ev.preventDefault(); const chosen = form.querySelector('input[name="paymethod-choice"]:checked')?.value; resultDialog.close(); finish(chosen || preferred); };
+      const onClose = () => finish(null);
+      form?.addEventListener('submit', onSubmit);
+      resultDialog.addEventListener('close', onClose, { once: true });
+    });
+  }
+
+  function showResult(title, content) {
+    $('#result-content').innerHTML = `<p class="eyebrow"><span class="eyebrow-bar"></span> ${esc(title.toUpperCase())}</p>${content}`;
+    resultDialog.showModal();
+  }
+  function resourceLabel(status) {
+    const map = { installing: ['Sedang dipasang', 'status-warn'], reinstalling: ['Reinstall berjalan', 'status-warn'], egg_changed: ['Konfigurasi egg diperbarui', 'status-warn'], egg_changed_install_failed: ['Reinstall belum berjalan', 'status-warn'], missing_grace_period: ['Masa tenggang 3 hari', 'status-off'], missing: ['Tidak ditemukan', 'status-off'], suspended: ['Ditangguhkan', 'status-off'], running: ['Berjalan', ''], offline: ['Offline', 'status-off'] };
+    return map[status] || [status || 'Status belum tersedia', 'status-warn'];
+  }
+  function runtimeBadge(runtime) {
+    if (!runtime) return '';
+    return `<span class="runtime-tag runtime-${esc(runtime.key || 'other')}"><i class="fa-solid ${runtimeIcon(runtime.key)}"></i> ${esc(runtime.label || 'Runtime')}</span>`;
+  }
+  function runtimeIcon(key) {
+    const map = { bun: 'fa-bowl-food', nodejs: 'fa-brands fa-node-js', python: 'fa-brands fa-python', go: 'fa-code', java: 'fa-mug-hot', php: 'fa-brands fa-php', ruby: 'fa-gem', dotnet: 'fa-code', rust: 'fa-gears', generic: 'fa-box', other: 'fa-cube' };
+    return map[key] || 'fa-cube';
+  }
+  function findEgg(eggs, eggId) { return (eggs || []).find((egg) => Number(egg.id) === Number(eggId)) || null; }
+
+  function renderServer(server, eggs) {
+    const [label, statusClass] = resourceLabel(server.status);
+    const missing = server.status === 'missing_grace_period' || server.status === 'missing';
+    const currentEgg = findEgg(eggs, server.egg_id);
+    const eggOptions = eggs.map((egg) => `<option value="${Number(egg.id)}" ${Number(egg.id) === Number(server.egg_id) ? 'selected' : ''}>${esc(egg.runtime?.label || 'Egg')} — ${esc(egg.name)}</option>`).join('');
+    const controlReady = Boolean(state.config.control?.enabled);
+    return `<article class="server-card">
+      ${missing ? `<div class="notice notice-danger"><i class="fa-solid fa-triangle-exclamation"></i><div><strong>Server tidak aktif.</strong><br>Akan dihapus otomatis pada ${esc(formatDate(server.missing_delete_at))}. Hapus sekarang bila tidak diperlukan.</div></div>` : ''}
+      <div class="server-card-top"><div><strong class="server-name">${esc(server.name)}</strong><span class="server-sub">ID panel ${esc(server.ptero_server_id)} · ${currentEgg ? esc(currentEgg.name) : `Egg ${esc(server.egg_id || '—')}`}</span></div><span class="status-badge ${statusClass}">${esc(label)}</span></div>
+      <div class="server-runtime-row">${currentEgg ? runtimeBadge(currentEgg.runtime) : ''}${currentEgg?.image ? `<code class="runtime-image">${esc(currentEgg.image)}</code>` : ''}</div>
+      <div class="server-specs"><div><span>RAM</span><strong>${Number(server.memory_mb).toLocaleString('id-ID')} MB</strong></div><div><span>CPU</span><strong>${Number(server.cpu_percent).toLocaleString('id-ID')}%</strong></div><div><span>Disk</span><strong>${(Number(server.disk_mb) / 1024).toFixed(1)} GB</strong></div></div>
+      <p class="server-usage-note">${controlReady ? 'Kontrol penuh tersedia di Ruang Kontrol Server tanpa keluar dari website ini.' : 'Pemakaian langsung: buka panel Pterodactyl. Admin dapat mengaktifkan Ruang Kontrol Server.'}</p>
+      <div class="server-actions">${!missing && controlReady ? `<button class="mini-button control-open-btn" data-action="control-open" data-id="${server.id}"><i class="fa-solid fa-terminal"></i> Kontrol server</button>` : ''}${state.config.panelUrl ? `<a class="mini-button" href="${esc(state.config.panelUrl)}" target="_blank" rel="noopener">Buka panel <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}
+      ${!missing ? `<button class="mini-button" data-action="reinstall" data-id="${server.id}">Reinstall</button><button class="mini-button" data-action="egg" data-id="${server.id}"><i class="fa-solid fa-repeat"></i> Ganti runtime</button>` : ''}
+      <button class="mini-button danger" data-action="delete-server" data-id="${server.id}">${missing ? 'Hapus sekarang' : 'Hapus server'}</button></div>
+      ${!missing && eggs.length ? `<div class="server-egg-select"><select class="field" data-egg-for="${server.id}" aria-label="Runtime baru"><option value="">Pilih runtime tujuan…</option>${eggOptions}</select></div>` : ''}
+    </article>`;
+  }
+
+  async function loadDashboard() {
+    if (!state.user) return;
+    if (window.Zapp?.control?.close) window.Zapp.control.close();
+    state.activeServer = null;
+    try {
+      const [data, eggsResult, catalogResult, paymentCatalog] = await Promise.all([
+        api('/api/dashboard'), api('/api/eggs').catch(() => ({ eggs: [] })), api('/api/redemptions/catalog'), api('/api/payments/catalog')
+      ]);
+      state.dashboard = data;
+      state.dashboard.eggs = eggsResult.eggs || [];
+      state.dashboard.runtimes = eggsResult.runtimes || [];
+      state.dashboard.autoDetect = Boolean(eggsResult.autoDetect);
+      state.dashboard.catalog = catalogResult.items || [];
+      state.dashboard.paymentCatalog = paymentCatalog.items || [];
+      $('#public-view').hidden = true;
+      $('#dashboard-view').hidden = false;
+      $('#login-open').hidden = true;
+      $('#dashboard-link').hidden = false;
+      renderDashboard(data);
+      maybeTerms(data.user);
+      installAd(data.user);
+      scheduleAdblockProbe();
+    } catch (error) {
+      if (error.status === 403) { state.user = null; showLanding(); }
+      toast(error.message, 'error');
+    }
+  }
+
+  function termsKey(user) { return `zapplink_terms_${user?.id || 'guest'}_${state.config?.termsVersion || 'current'}`; }
+  function maybeTerms(user) {
+    // Tampil otomatis saat pertama masuk dashboard:
+    // - jika user sudah menyetujui versi ini dan memilih "jangan munculkan lagi" -> skip.
+    // - jika localStorage versi ini sudah menerima -> skip (kunjungan berikutnya tidak terganggu).
+    const acceptedHidden = user.terms_hidden && user.terms_version === state.config.termsVersion;
+    const acceptedLocally = Boolean(localStorage.getItem(termsKey(user)));
+    if (acceptedHidden || acceptedLocally || state.termsDismissed === termsKey(user)) return;
+    const dialog = $('#terms-dialog');
+    if (dialog && !dialog.open) { const hide = $('#terms-hide'); if (hide) hide.checked = false; dialog.showModal(); }
+  }
+
+  function installAd(user) {
+    const slot = $('#ad-slot');
+    if (!slot || user.subscriptionActive || user.planAdFree || !state.config.ads.scriptUrl || state.adLoaded) return;
+    const scriptUrl = state.config.ads.scriptUrl;
+    try { if (new URL(scriptUrl).protocol !== 'https:') return; } catch { return; }
+    const script = document.createElement('script'); script.async = true; script.src = scriptUrl; script.referrerPolicy = 'no-referrer';
+    if (state.config.ads.zoneId) script.dataset.zone = state.config.ads.zoneId;
+    script.onerror = () => { state.adBlockProbeFailed = true; window.Zapp?.scheduleAdblockCheck?.(); };
+    slot.append(script);
+    state.adLoaded = true;
+  }
+  function scheduleAdblockProbe() { setTimeout(() => window.Zapp?.scheduleAdblockCheck?.(), 1800); }
+
+  function renderDashboard(data) {
+    const user = data.user;
+    const eggs = state.dashboard.eggs || [];
+    const attendance = data.attendance || {};
+    const claimedToday = attendance.last_claim_date === jakartaDate();
+    const yesterday = jakartaDate(new Date(Date.now() - 86400000));
+    const nextStreak = attendance.last_claim_date === yesterday ? (Number(attendance.streak_day || 0) % 7) + 1 : 1;
+    const claimAmount = Math.round(5 * (1 + 0.05 * (nextStreak - 1)));
+    const slots = data.quota;
+    const plan = data.plan || { key: 'free', name: 'Free', isPaid: false, status: 'none', plans: [] };
+    const planPaid = Boolean(plan.isPaid);
+    const adFree = Boolean(planPaid && plan.adFree);
+    const planExpired = plan.status === 'expired';
+    const subscription = planPaid ? `${plan.name} · Aktif · ${plan.daysLeft ?? 0} hari lagi` : planExpired ? `${plan.name || plan.lastPlanKey || 'Paket'} · Expired` : 'Free';
+    const planName = planPaid ? plan.name : planExpired ? 'Expired' : 'Free';
+    const planDaysLabel = planPaid ? `${plan.daysLeft ?? 0} hari` : '—';
+    const planPlans = plan.plans || [];
+    const planCards = planPlans.map((item) => {
+      const current = planPaid && item.key === plan.key;
+      const upgrade = planPaid && item.priceIdr > (plan.priceIdr ?? 0);
+      const actionLabel = current ? 'Perpanjang' : planPaid ? (upgrade ? 'Upgrade' : 'Ganti') : 'Pilih paket';
+      return `<article class="plan-option ${current ? 'current' : ''}"><h4>${esc(item.name)}</h4><span class="plan-option-price">${esc(formatMoney(item.priceIdr))} <small>/ ${item.durationDays} hari</small></span><small>${item.maxServers} slot · ${item.memoryMb} MB RAM<br>${item.cpu}% CPU · ${(item.diskMb / 1024).toFixed(1)} GB disk<br>${item.adFree ? 'Bebas iklan' : 'Beriklan'}</small>${current ? '<span class="status-badge">PAKET AKTIF</span>' : ''}<button class="mini-button" data-action="buy-plan" data-plan="${esc(item.key)}">${actionLabel}${current ? ' <i class="fa-solid fa-rotate"></i>' : ' <i class="fa-solid fa-arrow-right"></i>'}</button></article>`;
+    }).join('');
+    const planBanner = planPaid
+      ? `<div class="plan-active-banner"><div><h3>Paket ${esc(plan.name)} aktif</h3><p>Berlaku sampai <strong>${esc(formatDate(plan.expiresAt))}</strong> · sisa <strong>${plan.daysLeft ?? 0} hari</strong> · mulai ${esc(formatDate(plan.startedAt))}</p><div class="plan-progress"><i style="width:${Math.max(4, Math.min(100, Math.round(((plan.daysLeft ?? 0) / Math.max(1, Number(planPlans.find((p) => p.key === plan.key)?.durationDays || 30))) * 100)))}%"></i></div></div><button class="button button-dark button-small" data-action="buy-plan" data-plan="${esc(plan.key)}"><i class="fa-solid fa-rotate"></i> Perpanjang</button></div>`
+      : planExpired ? `<div class="plan-active-banner expired"><div><h3>Paket berbayar kamu telah berakhir</h3><p>Akun kembali ke paket Free. Data akun dan server tetap aman. Perpanjang atau pilih paket untuk mengaktifkan kembali.</p></div><button class="button button-dark button-small" data-action="buy-plan" data-plan="${esc(plan.lastPlanKey || planPlans[0]?.key || '')}"><i class="fa-solid fa-rotate"></i> Perpanjang sekarang</button></div>`
+      : '';
+    const planHistoryRows = (data.planHistory || []).length
+      ? data.planHistory.map((h) => `<div class="history-row"><span>${esc(String(h.action).replaceAll('_', ' '))} · ${esc(h.plan_key)}<br><small>${esc(formatDate(h.created_at, true))}</small></span><b>${h.amount_idr ? esc(formatMoney(h.amount_idr)) : '—'}</b></div>`).join('')
+      : '<div class="empty-state">Belum ada riwayat paket.</div>';
+    const missingServers = data.servers.filter((server) => server.status === 'missing_grace_period');
+    const tickets = data.tickets.length ? data.tickets.map((ticket) => `<div class="ticket-row"><div><strong>${esc(ticket.subject)}</strong><small>${esc(ticket.category)} · ${esc(formatDate(ticket.created_at))}</small>${ticket.admin_reply ? `<details class="ticket-reply"><summary>Balasan admin</summary><p>${esc(ticket.admin_reply)}</p></details>` : ''}</div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${esc(ticket.status === 'closed' ? 'Selesai' : 'Menunggu')}</span></div>`).join('') : '<div class="empty-state">Belum ada tiket bantuan.</div>';
+    const payments = data.payments.length ? data.payments.map((payment) => `<div class="payment-row"><div><strong>${esc(payment.id)}</strong><small>${esc(formatMoney(payment.amount_idr))} · ${esc(formatDate(payment.created_at))}</small></div><span class="status-badge ${payment.status === 'paid' ? '' : 'status-warn'}">${esc(payment.status)}</span></div>`).join('') : '<div class="empty-state">Belum ada tagihan.</div>';
+    const ledger = data.ledger.length ? data.ledger.map((entry) => `<div class="history-row"><span>${esc(entry.reason.replaceAll('_', ' '))}<br><small>${esc(formatDate(entry.created_at, true))}</small></span><b class="${entry.amount >= 0 ? 'amount-positive' : 'amount-negative'}">${entry.amount >= 0 ? '+' : ''}${entry.amount} ${esc(state.config.coinName)}</b></div>`).join('') : '<div class="empty-state">Riwayat saldo akan muncul di sini.</div>';
+    const serverCards = data.servers.length ? data.servers.map((server) => renderServer(server, eggs)).join('') : '<div class="empty-state">Belum ada server. Gunakan formulir deploy setelah menghubungkan panel.</div>';
+    const runtimes = state.dashboard.runtimes || [];
+    const deployRuntimeOptions = runtimes.length
+      ? runtimes.map((rt) => `<optgroup label="${esc(rt.label)} (${rt.eggs.length})">${rt.eggs.map((egg) => `<option value="${Number(egg.id)}" ${Number(egg.id) === Number(state.dashboard.defaultEggId) ? 'selected' : ''}>${esc(egg.name)}${egg.image ? ` · ${esc(String(egg.image).split('/').pop())}` : ''}</option>`).join('')}</optgroup>`).join('')
+      : '<option value="">Tidak ada runtime yang terdeteksi</option>';
+    const deployRuntimeChips = runtimes.slice(0, 6).map((rt) => `<span class="runtime-chip"><i class="fa-solid ${runtimeIcon(rt.key)}"></i> ${esc(rt.label)} <b>${rt.eggs.length}</b></span>`).join('');
+    const eggOptions = eggs.map((egg) => `<option value="${Number(egg.id)}">${esc(egg.nest)} / ${esc(egg.name)}</option>`).join('');
+    const redemptionOptions = state.dashboard.catalog.map((item) => `<div class="redeem-option"><strong>${esc(item.label)}</strong><span>${item.cost} ${esc(state.config.coinName)}</span><button class="mini-button" data-action="redeem" data-item="${esc(item.key)}">Tukarkan</button></div>`).join('');
+    const panelConnected = state.config.panelConnected;
+    const showAccountForm = !user.email || !user.has_password;
+    $('#dashboard-view').innerHTML = `
+      <div class="dashboard-page">
+        <aside class="dashboard-sidebar"><div class="sidebar-user"><div class="avatar-block avatar-profile">${user.avatar?.url ? `<img src="${esc(user.avatar.url)}" alt="Foto profil" referrerpolicy="no-referrer">` : esc(user.username.slice(0, 1))}</div><div><strong>${esc(user.profile?.display_name || user.username)}</strong><span>${esc(user.role === 'admin' ? 'Administrator' : user.email || 'Akun Telegram')}</span></div></div>
+          <nav class="sidebar-nav"><button class="active" data-scroll="overview"><i class="fa-solid fa-table-columns"></i> Ringkasan</button><button data-scroll="servers"><i class="fa-solid fa-server"></i> Server</button><button data-scroll="wallet"><i class="fa-solid fa-coins"></i> ZapCoin</button><button data-scroll="payments"><i class="fa-solid fa-receipt"></i> Pembayaran</button><button data-scroll="support"><i class="fa-solid fa-life-ring"></i> Bantuan</button><button data-scroll="settings"><i class="fa-solid fa-gear"></i> Pengaturan</button></nav>
+          <div class="sidebar-bottom"><button data-action="panel-reset"><i class="fa-solid fa-key"></i> Reset password panel</button>${user.role === 'admin' ? '<a class="sidebar-admin" href="/admin">Buka dashboard admin →</a>' : ''}<button data-action="logout"><i class="fa-solid fa-arrow-right-from-bracket"></i> Keluar</button></div>
+        </aside>
+        <div class="dashboard-main">
+          <section id="overview"><div class="dashboard-header"><div><p>AKUN / RINGKASAN</p><h1>Halo, ${esc(user.username)}.</h1></div><div class="dashboard-header-actions"><a class="button button-outline" href="/" title="Kembali ke beranda">Beranda</a>${state.config.panelUrl ? `<a class="button button-dark" href="${esc(state.config.panelUrl)}" target="_blank" rel="noopener">Buka panel <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}</div></div>
+            <div class="stats-grid"><article class="stat-card"><span class="stat-label">Saldo ${esc(state.config.coinName)} <i class="fa-solid fa-coins"></i></span><strong>${Number(user.coins).toLocaleString('id-ID')}</strong></article><article class="stat-card"><span class="stat-label">Slot deploy <i class="fa-solid fa-server"></i></span><strong>${slots.used}<small> / ${slots.total}</small></strong></article><article class="stat-card"><span class="stat-label">Paket <i class="fa-solid fa-box"></i></span><strong class="stat-plan">${esc(planName)}</strong></article><article class="stat-card"><span class="stat-label">Sisa masa aktif <i class="fa-regular fa-clock"></i></span><strong class="stat-plan">${esc(planDaysLabel)}</strong></article><article class="stat-card"><span class="stat-label">Streak hari ini <i class="fa-regular fa-calendar-check"></i></span><strong>${attendance.streak_day || 0}<small> / 7</small></strong></article></div>
+            ${missingServers.map((server) => `<div class="notice notice-danger"><i class="fa-solid fa-triangle-exclamation"></i><div>Server <strong>${esc(server.name)}</strong> tidak ditemukan di panel setelah restore. Server akan dibersihkan pada ${esc(formatDate(server.missing_delete_at))}. Kamu bisa menghapusnya sekarang dari bagian Server.</div></div>`).join('')}
+          </section>
+          <section class="dashboard-section" id="servers"><div class="dashboard-section-head"><div><h2>Server milikmu</h2><p>Kepemilikan diperiksa pada backend untuk setiap tindakan.</p></div><span class="status-badge ${panelConnected ? '' : 'status-warn'}">${panelConnected ? 'PANEL TERHUBUNG' : 'PANEL BELUM DIATUR'}</span></div>
+            ${panelConnected ? `<form class="dashboard-form deploy-form" data-form="create-server"><div class="deploy-head"><div><label>Nama server<input name="name" maxlength="100" placeholder="Contoh: server-komunitas" required></label></div><div><label>Runtime yang dipakai<select name="eggId" required>${deployRuntimeOptions}</select></label></div></div><div class="runtime-detect-row"><span class="small-muted"><i class="fa-solid fa-magnifying-glass"></i> ${state.dashboard.autoDetect ? 'Terdeteksi otomatis dari panel' : 'Dibatasi admin'} · pilih runtime lalu deploy:</span>${deployRuntimeChips}</div><button class="button button-dark" type="submit" ${!eggs.length || slots.used >= slots.total ? 'disabled' : ''}>Deploy server <i class="fa-solid fa-plus"></i></button>${slots.used >= slots.total ? '<small>Slot penuh. Tukarkan ZapCoin atau aktifkan tambahan slot.</small>' : ''}</form>` : '<div class="empty-state">Admin perlu mengisi konfigurasi Pterodactyl di file .env sebelum deploy diaktifkan.</div>'}
+            <div class="server-grid">${serverCards}</div>
+          </section>
+          ${!adFree ? `<section class="ad-container" id="ad-slot"><div class="ad-label">IKLAN</div>${state.config.ads.scriptUrl ? '' : '<span class="small-muted">Slot iklan Free · Adsterra belum dikonfigurasi</span>'}</section>` : ''}
+          <section class="dashboard-section" id="wallet"><div class="dashboard-section-head"><div><h2>ZapCoin</h2><p>Saldo aman saat streak terputus. Semua perubahan dicatat.</p></div><span class="status-badge">${Number(user.coins)} ${esc(state.config.coinName)}</span></div>
+            <div class="split-grid"><div class="panel-box"><h3>Absensi harian</h3><p>${claimedToday ? `Hari ke-${attendance.streak_day || 0} dari 7 sudah dicatat.` : `Klaim hari ke-${nextStreak}; bonus ${(nextStreak - 1) * 5}% dibulatkan ke koin utuh.`}</p><div class="attendance-box"><div><strong>${claimedToday ? 'Sudah diklaim hari ini' : 'Klaim hari ini'}</strong><span>${claimedToday ? 'Besok kembali untuk menjaga streak.' : 'Streak yang terputus mulai lagi dari hari pertama.'}</span><div class="streak-dots">${Array.from({ length: 7 }, (_, i) => `<span class="${i < (attendance.streak_day || 0) ? 'on' : ''}"></span>`).join('')}</div></div><button class="button button-dark" data-action="attendance" ${claimedToday ? 'disabled' : ''}>${claimedToday ? 'Selesai' : `Klaim +${claimAmount}`}</button></div></div>
+              <div class="panel-box"><h3>Ajak teman</h3><p>Kamu dan temanmu mendapat 5 koin setelah akun baru login pertama.</p><div class="referral-field"><input readonly value="${esc(data.referralLink)}" id="referral-link"><button class="mini-button" data-action="copy-referral">Salin</button></div><p class="small-muted" style="margin:8px 0 0">Kode: ${esc(user.referral_code)} · ${data.referralStats.total} undangan · ${data.referralStats.rewarded} hadiah sudah dicatat</p></div></div>
+            <div class="panel-box" style="margin-top:14px"><h3>Tukar saldo</h3><p>Peningkatan spesifikasi disinkronkan ke panel sebelum saldo dipotong permanen. Jika panel menolak, saldo dikembalikan.</p>${data.servers.length ? `<label class="form-label">Server untuk peningkatan<select class="field" id="redeem-server">${data.servers.filter((s) => !['missing','missing_grace_period'].includes(s.status)).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>` : '<p class="small-muted">Deploy server sebelum menukar upgrade spesifikasi.</p>'}<div class="redemption-grid" style="margin-top:10px">${redemptionOptions}</div></div>
+            <div class="split-grid" style="margin-top:14px"><div class="panel-box"><h3>Riwayat saldo</h3><div class="history-list">${ledger}</div></div><div class="panel-box"><h3>Akun panel</h3>${user.ptero_user_id ? `<p>Username panel: <strong>${esc(user.ptero_username)}</strong></p><button class="mini-button" data-action="panel-reset">Buat password panel baru</button><p class="small-muted">Password hanya ditampilkan sekali setelah reset.</p>` : '<p>Akun panel dibuat saat deploy server pertama.</p>'}</div></div>
+          </section>
+          <section class="dashboard-section" id="payments"><div class="dashboard-section-head"><div><h2>Paket &amp; Pembayaran</h2><p>Bandingkan paket, perpanjang, atau upgrade lewat QRIS dinamis.</p></div><span class="status-badge ${planPaid ? '' : 'status-warn'}">${esc(subscription)}</span></div>
+            ${planBanner}
+            <div class="split-grid" style="grid-template-columns:1fr;"><div class="panel-box"><h3>Pilih atau upgrade paket</h3><p>Paket berbayar menaikkan CPU, RAM, disk, slot deploy, dan menyembunyikan iklan selama masa aktif. Perubahan limit server disinkronkan ke panel.</p><div class="plan-cards">${planCards || '<div class="empty-state">Belum ada paket berbayar yang dikonfigurasi admin.</div>'}</div></div></div>
+            <div class="split-grid" style="margin-top:14px"><div class="panel-box"><h3>Upgrade server via QRIS</h3><p>Upgrade manual khusus server diterapkan setelah pembayaran disetujui.</p><form class="dashboard-form" data-form="payment-request"><label>Produk<select name="kind" id="payment-kind">${state.dashboard.paymentCatalog.filter((item) => !String(item.key).startsWith('plan:')).map((item) => `<option value="${esc(item.key)}" data-needs-server="${item.needsServer}">${esc(item.label)} · ${esc(formatMoney(item.priceIdr))}</option>`).join('')}</select></label><label id="payment-server-wrap">Server tujuan<select class="field" name="serverId">${data.servers.filter((server) => !['missing','missing_grace_period'].includes(server.status)).map((server) => `<option value="${server.id}">${esc(server.name)}</option>`).join('')}</select></label><button class="button button-dark" type="submit">Buat tagihan QRIS <i class="fa-solid fa-arrow-right"></i></button></form></div><div class="panel-box"><h3>Riwayat tagihan &amp; paket</h3>${payments}<div style="margin-top:10px">${planHistoryRows}</div></div></div>
+          </section>
+          <section class="dashboard-section" id="support"><div class="dashboard-section-head"><div><h2>Bantuan</h2><p>Kendala server, migrasi egg, dan verifikasi pembayaran.</p></div></div>
+            <div class="split-grid"><div class="panel-box"><h3>Buat tiket</h3><form class="dashboard-form" data-form="ticket"><label>Kategori<select name="category"><option value="support">Pertanyaan umum</option><option value="technical">Kendala teknis</option><option value="payment">Pembayaran</option><option value="egg_migration">Migrasi egg</option></select></label><label>Subjek<input name="subject" required minlength="4" maxlength="120"></label><label>Pesan<textarea name="message" required minlength="10" maxlength="4000"></textarea></label><button class="button button-dark" type="submit">Kirim tiket</button></form></div><div class="panel-box"><h3>Tiket terbaru</h3>${tickets}</div></div>
+          </section>
+          <section class="dashboard-section" id="settings"><div class="dashboard-section-head"><div><h2>Pengaturan akun</h2><p>Profil, foto profil, tampilan, notifikasi, privasi, keamanan, dan verifikasi klaim.</p></div></div>
+            <div id="settings-container"><div class="empty-state">Membuka pengaturan…</div></div>
+          </section>
+        </div>
+      </div>`;
+    $$('.sidebar-nav button', $('#dashboard-view')).forEach((button) => button.addEventListener('click', () => {
+      $$('.sidebar-nav button', $('#dashboard-view')).forEach((item) => item.classList.toggle('active', item === button));
+      document.getElementById(button.dataset.scroll)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+    const paymentKind = $('#payment-kind');
+    if (paymentKind) {
+      const toggleTarget = () => { $('#payment-server-wrap').hidden = paymentKind.selectedOptions[0]?.dataset.needsServer !== 'true'; };
+      paymentKind.addEventListener('change', toggleTarget); toggleTarget();
+    }
+    if (window.Motion?.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const cards = $$('.stat-card, .server-card, .panel-box', $('#dashboard-view'));
+      cards.forEach((card, index) => window.Motion.animate(card, { opacity: [0, 1], y: [8, 0] }, { duration: 0.28, delay: Math.min(index * 0.025, 0.2), ease: 'easeOut' }));
+    }
+    // Muat modul Pengaturan lengkap (profil, avatar, tampilan, notifikasi, dsb).
+    const settingsContainer = $('#settings-container');
+    if (settingsContainer && window.Zapp?.openProfileSettings) {
+      window.Zapp.openProfileSettings(settingsContainer, 'profile').catch((error) => { settingsContainer.innerHTML = `<div class="notice notice-danger">${esc(error.message)}</div>`; });
+    }
+  }
+
+  async function actionRequest(url, body = {}) {
+    const captchaToken = await askCaptcha();
+    if (!captchaToken) return null;
+    const result = await api(url, { method: 'POST', body: { ...body, captchaToken } });
+    return result;
+  }
+
+  async function handleClick(event) {
+    const open = event.target.closest('[data-open-auth]');
+    if (open) return openAuth(open.dataset.openAuth);
+    if (event.target.closest('[data-close-dialog]')) { authDialog.close(); return; }
+    if (event.target.closest('[data-close-result]')) { stopPaymentPolling(); resultDialog.close(); return; }
+    if (event.target.closest('[data-close-terms]')) { finishTerms(false); return; }
+    if (event.target.closest('#terms-accept')) { finishTerms($('#terms-hide').checked); return; }
+    if (event.target.closest('[data-auth-tab]')) return setAuthMode(event.target.closest('[data-auth-tab]').dataset.authTab);
+    if (event.target.closest('#menu-toggle')) { $('.desktop-nav').classList.toggle('mobile-open'); return; }
+    const action = event.target.closest('[data-action]');
+    if (!action) return;
+    try {
+      if (action.dataset.action === 'logout') {
+        await api('/api/auth/logout', { method: 'POST', body: {} }); state.user = null; state.csrf = (await api('/api/csrf')).token; showLanding(); toast('Kamu sudah keluar.', 'success');
+      }
+      if (action.dataset.action === 'copy-referral') {
+        await navigator.clipboard.writeText($('#referral-link').value); toast('Tautan referral disalin.', 'success');
+      }
+      if (action.dataset.action === 'attendance') {
+        const result = await actionRequest('/api/attendance/claim'); if (result) { toast(`Absensi masuk: +${result.amount} ${state.config.coinName}.`, 'success'); await loadDashboard(); }
+      }
+      if (action.dataset.action === 'panel-reset') {
+        const result = await actionRequest('/api/panel/reset-password'); if (!result) return;
+        showResult('Kredensial panel baru', `<h2>Simpan password sekarang.</h2><p>Password ini tidak disimpan dan tidak dapat dilihat kembali. Jika hilang, buat reset baru.</p><div class="credential-box"><strong>Username: <code>${esc(result.username)}</code></strong><strong>Password: <code>${esc(result.password)}</code></strong></div><p><a class="button button-dark" href="${esc(result.panelUrl)}" target="_blank" rel="noopener">Buka panel <i class="fa-solid fa-arrow-up-right-from-square"></i></a></p>`);
+      }
+      if (action.dataset.action === 'control-open') {
+        state.activeServer = Number(action.dataset.id);
+        if (window.Zapp?.control?.open) window.Zapp.control.open(Number(action.dataset.id));
+        else toast('Modul Ruang Kontrol belum termuat. Muat ulang halaman.', 'error');
+        return;
+      }
+      if (action.dataset.action === 'delete-server') {
+        if (!window.confirm('Hapus server ini dari panel? Data di server akan terhapus dan tidak dapat dipulihkan.')) return;
+        const result = await actionRequest(`/api/servers/${action.dataset.id}/delete`); if (result) { toast('Server dihapus.', 'success'); await loadDashboard(); }
+      }
+      if (action.dataset.action === 'reinstall') {
+        if (!window.confirm('Reinstall dapat menjalankan ulang skrip pemasangan pada server. Pastikan data penting sudah dicadangkan. Lanjutkan?')) return;
+        const result = await actionRequest(`/api/servers/${action.dataset.id}/reinstall`); if (result) { toast('Permintaan reinstall dikirim.', 'success'); await loadDashboard(); }
+      }
+      if (action.dataset.action === 'buy-plan') {
+        const planKey = action.dataset.plan;
+        if (!planKey) return toast('Pilih paket terlebih dahulu.', 'error');
+        const planInfo = (state.dashboard.plan?.plans || []).find((p) => p.key === planKey);
+        const method = await askPaymentMethod('plan', planInfo ? `Paket ${planInfo.name}` : 'Paket');
+        if (method === null) return; // batal
+        const result = await actionRequest('/api/payments', { kind: `plan:${planKey}`, ...(method ? { paymentMethod: method } : {}) });
+        if (!result) return;
+        paymentDialogHtml(result, 'Tagihan paket dibuat');
+        return;
+      }
+      if (action.dataset.action === 'egg') {
+        const select = $(`[data-egg-for="${action.dataset.id}"]`);
+        const eggId = Number(select?.value);
+        if (!eggId) return toast('Pilih runtime tujuan terlebih dahulu.', 'error');
+        const targetEgg = findEgg(state.dashboard.eggs, eggId);
+        const targetLabel = targetEgg ? `${targetEgg.runtime?.label || 'Runtime'} (${targetEgg.name})` : 'runtime baru';
+        if (!window.confirm(`Ganti runtime server ke ${targetLabel}? Konfigurasi startup diganti dan server akan di-reinstall. Skrip egg dapat mengubah atau menimpa berkas server. Cadangkan data dahulu. Lanjutkan?`)) return;
+        const result = await actionRequest(`/api/servers/${action.dataset.id}/egg`, { eggId, confirmDataReset: true }); if (result) { toast(`Runtime diganti ke ${targetEgg?.runtime?.label || 'egg baru'}, reinstall dimulai.`, 'success'); await loadDashboard(); }
+      }
+      if (action.dataset.action === 'redeem') {
+        const serverId = $('#redeem-server')?.value;
+        const item = state.dashboard.catalog.find((entry) => entry.key === action.dataset.item);
+        if (item && !['extra_slot'].includes(item.type) && !serverId) return toast('Deploy server sebelum menukar upgrade.', 'error');
+        const result = await actionRequest('/api/redemptions', { itemKey: action.dataset.item, ...(serverId ? { serverId } : {}) });
+        if (result) { toast('Penukaran berhasil diproses.', 'success'); await loadDashboard(); }
+      }
+    } catch (error) { toast(error.message, 'error'); }
+  }
+
+  function finishTerms(saveAccount) {
+    const dialog = $('#terms-dialog');
+    const key = termsKey(state.user);
+    dialog.close();
+    if (!state.user) return;
+    // Klik "Saya Mengerti & Setuju": catat persetujuan versi ini ke database.
+    // - Checkbox "Jangan munculkan lagi" dicentang -> terms_hidden=1 di DB + localStorage (tidak muncul di kunjungan berikutnya).
+    // - Tidak dicentang -> tetap tersimpan persetujuan versi, dialog akan muncul lagi di kunjungan berikutnya.
+    state.termsDismissed = key;
+    if (saveAccount) {
+      localStorage.setItem(key, '1');
+      api('/api/preferences/terms', { method: 'POST', body: { hidden: true } }).catch((error) => toast(error.message, 'error'));
+    } else {
+      api('/api/preferences/terms', { method: 'POST', body: { hidden: false } }).catch(() => {});
+    }
+  }
+
+  async function handleSubmit(event) {
+    const form = event.target;
+    if (form.id === 'login-form' || form.id === 'register-form') {
+      event.preventDefault(); return submitAuth(form, form.id === 'register-form' ? 'register' : 'login');
+    }
+    if (form.id === 'captcha-form') return;
+    const kind = form.dataset.form;
+    if (!kind && form.id !== 'proof-upload') return;
+    event.preventDefault();
+    try {
+      if (kind === 'create-server') {
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const result = await actionRequest('/api/servers', { name: payload.name, eggId: Number(payload.eggId) });
+        if (result) {
+          if (result.credentials) showResult('Kredensial panel dibuat', `<h2>Simpan password panel.</h2><p>Password ini hanya ditampilkan sekarang.</p><div class="credential-box"><strong>Username: <code>${esc(result.credentials.username)}</code></strong><strong>Password: <code>${esc(result.credentials.password)}</code></strong></div><p><a class="button button-dark" href="${esc(result.panelUrl)}" target="_blank" rel="noopener">Buka panel</a></p>`);
+          toast('Server masuk antrean pemasangan.', 'success'); await loadDashboard();
+        }
+      }
+      if (kind === 'ticket') {
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const result = await actionRequest('/api/tickets', payload); if (result) { toast('Tiket terkirim.', 'success'); await loadDashboard(); }
+      }
+      if (kind === 'credentials') {
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const result = await actionRequest('/api/account/credentials', payload); if (result) { toast('Kredensial akun tersimpan.', 'success'); await loadDashboard(); }
+      }
+      if (kind === 'payment-request') {
+        const values = Object.fromEntries(new FormData(form).entries());
+        const product = state.dashboard.paymentCatalog.find((item) => item.key === values.kind);
+        if (product?.needsServer && !values.serverId) return toast('Deploy server sebelum membeli upgrade spesifikasi.', 'error');
+        const method = await askPaymentMethod('upgrade', product ? product.label : 'Upgrade');
+        if (method === null) return;
+        const result = await actionRequest('/api/payments', { kind: values.kind, ...(values.serverId ? { serverId: values.serverId } : {}), ...(method ? { paymentMethod: method } : {}) });
+        if (!result) return;
+        paymentDialogHtml(result, 'Tagihan dibuat');
+      }
+      if (form.id === 'proof-upload') {
+        const captchaToken = await askCaptcha(); if (!captchaToken) return;
+        const data = new FormData(form); data.append('captchaToken', captchaToken);
+        await api(`/api/payments/${encodeURIComponent(form.dataset.paymentId)}/proof`, { method: 'POST', body: data });
+        resultDialog.close(); toast('Bukti terkirim untuk pemeriksaan admin.', 'success'); await loadDashboard();
+      }
+    } catch (error) { toast(error.message, 'error'); }
+  }
+
+  async function onDiscord() {
+    try {
+      const captchaToken = await askCaptcha(); if (!captchaToken) return;
+      const result = await api('/api/auth/discord/start', { method: 'POST', body: { captchaToken } });
+      location.href = result.url;
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  function mountTelegramWidget() {
+    if (!state.config?.providers.telegram || $('#telegram-widget script')) return;
+    const container = $('#telegram-widget'); container.replaceChildren();
+    const script = document.createElement('script');
+    script.async = true; script.src = 'https://telegram.org/js/telegram-widget.js?22';
+    script.dataset.telegramLogin = state.config.providers.telegramUsername;
+    script.dataset.size = 'large'; script.dataset.userpic = 'false'; script.dataset.authUrl = state.telegramAuthUrl;
+    container.append(script);
+  }
+
+  document.addEventListener('click', handleClick);
+  document.addEventListener('submit', handleSubmit);
+  document.addEventListener('change', (event) => {
+    if (event.target.id === 'payment-kind') $('#payment-server-wrap').hidden = event.target.selectedOptions[0]?.dataset.needsServer !== 'true';
+  });
+  $('#discord-login').addEventListener('click', onDiscord);
+  $('#telegram-login').addEventListener('click', () => {
+    if (!state.config?.providers.telegram) return toast('Login Telegram belum disiapkan oleh admin.', 'error');
+    if (!activeAuthCaptchaToken()) return toast('Selesaikan captcha terlebih dahulu, lalu tekan Telegram lagi.', 'error');
+    api('/api/auth/telegram/prepare', { method: 'POST', body: { captchaToken: activeAuthCaptchaToken() } })
+      .then((result) => { state.telegramAuthUrl = result.authUrl; mountTelegramWidget(); })
+      .catch((error) => { toast(error.message, 'error'); setupAuthCaptcha(); });
+  });
+  $('[data-captcha-cancel]').addEventListener('click', () => captchaDialog.close());
+  authDialog.addEventListener('click', (event) => { if (event.target === authDialog) authDialog.close(); });
+  $('#terms-dialog').addEventListener('cancel', () => finishTerms(false));
+  // Ekspos API internal untuk modul dashboard lanjutan (Ruang Kontrol & Pengaturan).
+  window.Zapp = {
+    $, $$, esc, api, toast, state, askCaptcha, formatDate, formatMoney, showResult,
+    loadDashboard: () => loadDashboard(), refreshProfile: async () => { const me = await api('/api/account/me'); state.user = { ...state.user, ...me.user }; applyTheme(state.user); return me; },
+    onProfileUpdated: (result) => { if (result?.user) { state.user = { ...state.user, ...result.user, profile: result.user.profile, avatar: result.user.avatar }; applyTheme(state.user); } },
+    applyTheme
+  };
+  initialLoad();
+})();

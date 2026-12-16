@@ -1,0 +1,234 @@
+(() => {
+  'use strict';
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const state = { csrf: '', config: null, tab: 'users' };
+  const captchaDialog = $('#admin-captcha');
+  const captchaForm = $('#admin-captcha-form');
+
+  function esc(value) { return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+  function money(value) { return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(value) || 0); }
+  function date(value) { return value ? new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta' }).format(new Date(value)) : '—'; }
+  function toast(message, kind = '') {
+    const node = document.createElement('div'); node.className = `toast ${kind}`; node.textContent = message; $('#toast-region').append(node); setTimeout(() => node.remove(), 5000);
+  }
+  async function api(url, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {}); headers.set('Accept', 'application/json');
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && state.csrf) headers.set('X-CSRF-Token', state.csrf);
+    let body = options.body;
+    if (body && !(body instanceof FormData) && typeof body !== 'string') { headers.set('Content-Type', 'application/json'); body = JSON.stringify(body); }
+    if (body instanceof FormData && body.has('captchaToken')) headers.set('X-Captcha-Token', body.get('captchaToken'));
+    const response = await fetch(url, { ...options, method, headers, body, credentials: 'same-origin' });
+    const json = (response.headers.get('content-type') || '').includes('application/json');
+    const result = json ? await response.json() : await response.text();
+    if (!response.ok) throw new Error(typeof result === 'object' ? result.error : result || 'Permintaan gagal.');
+    return result;
+  }
+
+  function waitForCaptcha() {
+    return new Promise(async (resolve) => {
+      const container = $('#admin-captcha-widget'); container.replaceChildren();
+      const button = $('button[type="submit"]', captchaForm); button.disabled = true;
+      const finish = (token) => { captchaForm.removeEventListener('submit', submit); $('#captcha-cancel').removeEventListener('click', cancel); captchaDialog.removeEventListener('cancel', cancel); captchaDialog.close(); resolve(token); };
+      const submit = (event) => { event.preventDefault(); finish(readToken()); };
+      const cancel = () => finish(null);
+      let token = '';
+      const readToken = () => token || container.querySelector('input')?.value.trim() || '';
+      try {
+        const challenge = await api('/api/captcha');
+        if (challenge.mode === 'custom') {
+          const wrap = document.createElement('div'); wrap.className = 'captcha-custom';
+          const image = document.createElement('img'); image.src = challenge.image; image.alt = 'Kode verifikasi';
+          const question = document.createElement('p'); question.className = 'captcha-question'; question.textContent = challenge.question;
+          const input = document.createElement('input'); input.autocomplete = 'off'; input.placeholder = 'Jawaban'; input.setAttribute('aria-label', 'Jawaban captcha');
+          wrap.append(image, question, input); container.append(wrap); button.disabled = false;
+        } else {
+          if (!challenge.siteKey) throw new Error('Turnstile belum dikonfigurasi.');
+          let script = $('script[data-turnstile]');
+          if (!window.turnstile) await new Promise((res, rej) => {
+            if (script) { script.addEventListener('load', res, { once: true }); setTimeout(res, 2500); return; }
+            script = document.createElement('script'); script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'; script.async = true; script.dataset.turnstile = '1'; script.onload = res; script.onerror = () => rej(new Error('Turnstile tidak dapat dimuat.')); document.head.append(script);
+          });
+          const target = document.createElement('div'); container.append(target);
+          window.turnstile.render(target, { sitekey: challenge.siteKey, callback: (value) => { token = value; button.disabled = false; }, 'expired-callback': () => { token = ''; button.disabled = true; } });
+        }
+      } catch (error) { toast(error.message, 'error'); resolve(null); return; }
+      captchaForm.addEventListener('submit', submit); $('#captcha-cancel').addEventListener('click', cancel); captchaDialog.addEventListener('cancel', cancel); captchaDialog.showModal();
+    });
+  }
+
+  function showTab(name) {
+    state.tab = name;
+    $$('[data-tab]').forEach((button) => button.classList.toggle('active', button.dataset.tab === name));
+    $$('.admin-panel').forEach((panel) => panel.classList.toggle('active', panel.id === `tab-${name}`));
+  }
+  async function refreshSummary() {
+    const data = await api('/api/admin/summary');
+    const values = [['Pengguna', data.users], ['Server tercatat', data.servers], ['Tiket terbuka', data.openTickets], ['Tagihan menunggu', data.pendingPayments], ['Referral menunggu', data.outstandingReferrals]];
+    $('#admin-summary').innerHTML = values.map(([label, value]) => `<article class="admin-kpi"><span>${esc(label)}</span><strong>${Number(value).toLocaleString('id-ID')}</strong></article>`).join('');
+  }
+  async function loadUsers(query = '') {
+    const { users } = await api(`/api/admin/users?q=${encodeURIComponent(query)}`);
+    $('#users-body').innerHTML = users.length ? users.map((user) => `<tr><td><div class="admin-user"><strong>${esc(user.username)}</strong><small>${esc(user.email || 'Belum ada email')} · ID ${user.id}</small></div></td><td>${user.role === 'admin' ? '<span class="status-badge">ADMIN</span>' : 'Pengguna'}</td><td><span class="status-badge ${user.status === 'suspended' ? 'status-off' : ''}">${esc(user.status)}</span>${user.role !== 'admin' ? `<br><button class="mini-button ${user.status === 'active' ? 'danger' : ''}" data-action="user-status" data-id="${user.id}" data-status="${user.status === 'active' ? 'suspended' : 'active'}">${user.status === 'active' ? 'Tangguhkan' : 'Pulihkan'}</button>` : ''}</td><td><strong>${Number(user.coins).toLocaleString('id-ID')}</strong></td><td><span class="small-muted">${esc(user.referral_code)}</span><br><span class="small-muted">${user.referral_rewarded ? 'Referral reward' : '—'}</span></td><td><form class="coin-adjust" data-form="coin" data-user-id="${user.id}"><input type="number" name="amount" step="1" min="-10000" max="10000" placeholder="+/- koin" required><input name="reason" maxlength="120" placeholder="Alasan" required><button class="mini-button">Simpan</button></form></td></tr>`).join('') : '<tr><td colspan="6"><div class="empty-state">Pengguna tidak ditemukan.</div></td></tr>';
+  }
+  async function loadTickets() {
+    const { tickets } = await api('/api/admin/tickets');
+    $('#tickets-list').innerHTML = tickets.length ? tickets.map((ticket) => `<article class="admin-record"><div class="admin-record-head"><div><strong>#${ticket.id} · ${esc(ticket.subject)}</strong><small>${esc(ticket.username)} · ${esc(ticket.email || 'tanpa email')} · ${esc(ticket.category)} · ${esc(date(ticket.created_at))}</small></div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${esc(ticket.status)}</span></div><div class="admin-record-body">${esc(ticket.message)}${ticket.admin_reply ? `\n\nBalasan terakhir: ${esc(ticket.admin_reply)}` : ''}</div><form class="admin-reply" data-form="reply" data-ticket-id="${ticket.id}"><textarea name="reply" required maxlength="4000" placeholder="Tulis balasan untuk pengguna…"></textarea><select name="status"><option value="open" ${ticket.status === 'open' ? 'selected' : ''}>Tetap terbuka</option><option value="closed" ${ticket.status === 'closed' ? 'selected' : ''}>Tandai selesai</option></select><button class="mini-button">Kirim balasan</button></form></article>`).join('') : '<div class="empty-state">Belum ada tiket bantuan.</div>';
+  }
+  async function loadPayments() {
+    const { payments } = await api('/api/admin/payments');
+    $('#payments-list').innerHTML = payments.length ? payments.map((payment) => `<article class="admin-record"><div class="admin-record-head"><div><strong>${esc(payment.id)} · ${esc(money(payment.amount_idr))}</strong><small>${esc(payment.username)} · ${esc(payment.email || 'tanpa email')} · ${esc(date(payment.created_at))}</small></div><span class="status-badge ${payment.status === 'paid' ? '' : 'status-warn'}">${esc(payment.status)}</span></div><div class="admin-record-body">Produk: ${esc(payment.kind)}${payment.proof_path ? `\nBukti pembayaran: tersedia` : '\nBukti pembayaran: belum ada'}</div><div class="admin-payment-actions">${payment.proof_path ? `<a class="mini-button" href="/api/admin/payments/${encodeURIComponent(payment.id)}/proof" target="_blank" rel="noopener">Lihat bukti <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}${['pending','manual_review'].includes(payment.status) ? `<button class="mini-button" data-action="approve-payment" data-id="${esc(payment.id)}">Setujui</button><button class="mini-button danger" data-action="reject-payment" data-id="${esc(payment.id)}">Tolak</button>` : ''}</div></article>`).join('') : '<div class="empty-state">Belum ada tagihan.</div>';
+  }
+  async function refreshAll() { await Promise.all([refreshSummary(), loadUsers($('#user-search input')?.value || ''), loadTickets(), loadPayments(), loadAntifarm()]); }
+
+  async function refreshAll() { await Promise.all([refreshSummary(), loadUsers($('#user-search input')?.value || ''), loadTickets(), loadPayments(), loadAntifarm(), loadPlans()]); }
+
+  async function loadPlans() {
+    const data = await api('/api/admin/plans');
+    const list = $('#plans-list');
+    if (!list) return;
+    const fmtMoney = (n) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(Number(n) || 0);
+    list.innerHTML = (data.plans || []).map((p) => `<article class="admin-record"><div class="admin-record-head"><div><strong>${esc(p.name)} <span class="small-muted">(${esc(p.key)})</span></strong><small>${fmtMoney(p.priceIdr)} · ${p.durationDays} hari · ${p.maxServers} slot · ${p.cpu}% CPU · ${p.memoryMb} MB RAM · ${(p.diskMb / 1024).toFixed(1)} GB disk · ${p.adFree ? 'bebas iklan' : 'beriklan'}</small></div><span class="status-badge ${p.active ? '' : 'status-off'}">${p.active ? 'AKTIF' : 'NONAKTIF'}</span></div><form class="admin-reply plan-edit-form" data-form="plan-edit" data-key="${esc(p.key)}">
+      <input name="name" value="${esc(p.name)}" placeholder="Nama" required>
+      <input name="priceIdr" type="number" min="0" value="${p.priceIdr}" placeholder="Harga (IDR)" required>
+      <input name="durationDays" type="number" min="1" value="${p.durationDays}" placeholder="Durasi hari" required>
+      <input name="maxServers" type="number" min="1" value="${p.maxServers}" placeholder="Slot deploy" required>
+      <input name="cpu" type="number" min="0" value="${p.cpu}" placeholder="CPU %" required>
+      <input name="memoryMb" type="number" min="0" value="${p.memoryMb}" placeholder="RAM MB" required>
+      <input name="diskMb" type="number" min="0" value="${p.diskMb}" placeholder="Disk MB" required>
+      <label class="checkbox-row"><input type="checkbox" name="adFree" ${p.adFree ? 'checked' : ''}><span>Bebas iklan</span></label>
+      <label class="checkbox-row"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}><span>Aktif</span></label>
+      <button class="mini-button">Simpan</button></form></article>`).join('') || '<div class="empty-state">Belum ada paket berbayar.</div>';
+    const select = $('#plan-activate-select');
+    if (select) select.innerHTML = (data.plans || []).map((p) => `<option value="${esc(p.key)}">${esc(p.name)} (${p.durationDays} hari)</option>`).join('');
+    const history = await api('/api/admin/plan-history').catch(() => ({ history: [] }));
+    $('#plan-history').innerHTML = history.history.length ? `<div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Waktu</th><th>Akun</th><th>Paket</th><th>Aksi</th><th>Nominal</th><th>Berlaku sampai</th></tr></thead><tbody>${history.history.slice(0, 60).map((h) => `<tr><td>${esc(date(h.created_at))}</td><td>${esc(h.username)}</td><td>${esc(h.plan_key)}</td><td><span class="status-badge ${h.action === 'expired' ? 'status-off' : ''}">${esc(h.action)}</span></td><td>${h.amount_idr ? fmtMoney(h.amount_idr) : '—'}</td><td>${h.expires_at ? esc(date(h.expires_at)) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-state">Belum ada riwayat paket.</div>';
+  }
+
+  async function loadAntifarm() {
+    const data = await api('/api/admin/antifarm');
+    const cfg = data.config || {};
+    $('#antifarm-config').innerHTML = [['Status', cfg.enabled ? 'AKTIF' : 'NONAKTIF'], ['Maks klaim / IP / hari', cfg.maxClaimsPerIpPerDay], ['Maks akun / IP / hari', cfg.maxAccountsPerIpPerDay], ['Maks akun / perangkat / hari', cfg.maxAccountsPerDevicePerDay], ['Ambang IP bersama', cfg.sharedIpThreshold], ['Durasi pembatasan (menit)', cfg.restrictionMinutes]].map(([label, value]) => `<article class="admin-kpi"><span>${esc(label)}</span><strong>${esc(value)}</strong></article>`).join('');
+    $('#antifarm-restrictions').innerHTML = data.restrictions.length ? data.restrictions.map((r) => `<div class="admin-record"><div class="admin-record-head"><div><strong>#${r.id} · ${esc(r.username)} · ${esc(r.scope)}</strong><small>${esc(r.email || '')} · ${esc(date(r.created_at))}${r.ticket_id ? ` · tiket #${r.ticket_id}` : ''}</small></div><span class="status-badge ${['active', 'appeal_pending'].includes(r.status) ? 'status-warn' : ''}">${esc(r.status)}</span></div><div class="admin-record-body">${esc(r.reason)}${r.expires_at ? `
+Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions">${['active', 'appeal_pending'].includes(r.status) ? `<button class="mini-button" data-action="antifarm-lift" data-id="${r.id}">Cabut pembatasan</button>` : ''}</div></div>`).join('') : '<div class="empty-state">Tidak ada pembatasan.</div>';
+    $('#antifarm-devices').innerHTML = `
+      <h4 style="margin:0 0 6px;font-size:.76rem">Perangkat dipakai >1 akun</h4>
+      ${data.devices.length ? data.devices.map((d) => `<div class="admin-record"><div class="admin-record-body"><code>${esc(String(d.fingerprint_hash).slice(0, 24))}…</code> · ${d.accounts} akun · user ID: ${esc(d.user_ids || '—')} · terakhir ${esc(date(d.last_seen))}</div></div>`).join('') : '<div class="empty-state">Tidak ada perangkat ganda.</div>'}
+      <h4 style="margin:12px 0 6px;font-size:.76rem">Prefix IP bersama (CGNAT)</h4>
+      ${data.sharedIps.length ? data.sharedIps.map((s) => `<div class="admin-record"><div class="admin-record-body"><code>${esc(String(s.ip_prefix).slice(0, 16))}…</code> · ${s.accounts} akun · ${esc(s.last_seen)}</div></div>`).join('') : '<div class="empty-state">Belum ada IP bersama terdeteksi.</div>'}`;
+    $('#antifarm-events').innerHTML = data.events.length ? `<div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Waktu</th><th>Akun</th><th>Jenis</th><th>Aksi</th><th>Alasan</th></tr></thead><tbody>${data.events.slice(0, 60).map((e) => `<tr><td>${esc(date(e.created_at))}</td><td>${esc(e.username || ('#' + (e.user_id || '—')))}</td><td>${esc(e.kind)}</td><td><span class="status-badge ${e.action === 'allowed' ? '' : 'status-warn'}">${esc(e.action)}</span></td><td>${esc(e.reason || '—')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-state">Belum ada event.</div>';
+    const { events } = await api('/api/admin/payment-events');
+    $('#payment-events').innerHTML = events.length ? events.map((ev) => `<div class="admin-record"><div class="admin-record-head"><div><strong>Rp${Number(ev.amount_idr).toLocaleString('id-ID')} · ${esc(ev.sender_name || '—')}</strong><small>${esc(ev.source_app || '—')} · ${esc(date(ev.created_at))} · event ${esc(ev.event_id)}</small></div><span class="status-badge ${ev.matched ? '' : 'status-warn'}">${ev.matched ? 'COCOK' : 'BELUM COCOK'}</span></div>${ev.matched ? '' : `<div class="admin-payment-actions"><button class="mini-button" data-action="match-event" data-id="${ev.id}">Cocokkan ke tagihan pending</button></div>`}</div>`).join('') : '<div class="empty-state">Belum ada event QRIS Hook.</div>';
+  }
+
+  document.addEventListener('click', async (event) => {
+    const tab = event.target.closest('[data-tab]'); if (tab) return showTab(tab.dataset.tab);
+    const refresh = event.target.closest('[data-refresh]'); if (refresh) return refresh.dataset.refresh === 'tickets' ? loadTickets().catch((e) => toast(e.message, 'error')) : refresh.dataset.refresh === 'antifarm' ? loadAntifarm().catch((e) => toast(e.message, 'error')) : loadPayments().catch((e) => toast(e.message, 'error'));
+    const action = event.target.closest('[data-action]'); if (!action) return;
+    try {
+      const captchaToken = await waitForCaptcha(); if (!captchaToken) return;
+      let endpoint;
+      let body = { captchaToken };
+      if (action.dataset.action === 'approve-payment') endpoint = `/api/admin/payments/${encodeURIComponent(action.dataset.id)}/approve`;
+      else if (action.dataset.action === 'reject-payment') endpoint = `/api/admin/payments/${encodeURIComponent(action.dataset.id)}/reject`;
+      else if (action.dataset.action === 'user-status') { endpoint = `/api/admin/users/${encodeURIComponent(action.dataset.id)}/status`; body.status = action.dataset.status; }
+      else if (action.dataset.action === 'antifarm-lift') endpoint = `/api/admin/antifarm/restrictions/${encodeURIComponent(action.dataset.id)}/lift`;
+      else if (action.dataset.action === 'match-event') endpoint = `/api/admin/payment-events/${encodeURIComponent(action.dataset.id)}/match`;
+      const result = await api(endpoint, { method: 'POST', body });
+      toast(action.dataset.action === 'approve-payment' ? 'Pembayaran disetujui.' : action.dataset.action === 'reject-payment' ? 'Pembayaran ditolak.' : action.dataset.action === 'antifarm-lift' ? 'Pembatasan dicabut.' : action.dataset.action === 'match-event' ? 'Event dicocokkan dan pembayaran diproses.' : action.dataset.status === 'active' ? 'Akun dipulihkan.' : 'Akun ditangguhkan.', 'success'); await refreshAll();
+    } catch (error) { toast(error.message, 'error'); }
+  });
+
+  document.addEventListener('submit', async (event) => {
+    const form = event.target;
+    if (form.id === 'user-search') { event.preventDefault(); return loadUsers(new FormData(form).get('q') || '').catch((e) => toast(e.message, 'error')); }
+    if (form.id === 'antifarm-restrict-form') {
+      event.preventDefault();
+      const token = await waitForCaptcha(); if (!token) return;
+      const values = Object.fromEntries(new FormData(form).entries());
+      try {
+        await api('/api/admin/antifarm/restrict', { method: 'POST', body: { userId: Number(values.userId), scope: values.scope, reason: values.reason, captchaToken: token } });
+        toast('Pembatasan dipasang.', 'success'); form.reset(); await loadAntifarm();
+      } catch (error) { toast(error.message, 'error'); }
+      return;
+    }
+    if (form.id === 'restore-form') {
+      event.preventDefault();
+      const data = new FormData(form);
+      if (!data.get('confirm')) return toast('Konfirmasi pemulihan data terlebih dahulu.', 'error');
+      data.delete('confirm');
+      const token = await waitForCaptcha(); if (!token) return;
+      data.append('captchaToken', token);
+      const button = $('button[type="submit"]', form); button.disabled = true; button.textContent = 'Memeriksa panel dan memulihkan…';
+      try {
+        const result = await api('/api/admin/restore', { method: 'POST', body: data });
+        $('#restore-status').hidden = false;
+        $('#restore-status').textContent = `Restore selesai. ${result.users} pengguna, ${result.servers} server, ${result.ledger} catatan saldo, ${result.tickets} tiket, dan ${result.payments} tagihan diproses; ${result.missing} server tidak ditemukan dan masuk masa tenggang ${result.gracePeriodDays} hari.`;
+        toast('Restore selesai.', 'success'); await refreshAll();
+      } catch (error) { toast(error.message, 'error'); }
+      finally { button.disabled = false; button.textContent = 'Periksa dan restore'; }
+      return;
+    }
+    if (form.id === 'plan-activate-form') {
+      event.preventDefault();
+      const token = await waitForCaptcha(); if (!token) return;
+      const values = Object.fromEntries(new FormData(form).entries());
+      try {
+        await api(`/api/admin/plans/${encodeURIComponent(values.planKey)}/activate`, { method: 'POST', body: { userId: Number(values.userId), captchaToken: token } });
+        toast('Paket diaktifkan untuk user.', 'success'); form.reset(); await loadPlans();
+      } catch (error) { toast(error.message, 'error'); }
+      return;
+    }
+    const kind = form.dataset.form;
+    if (!kind) return;
+    event.preventDefault();
+    try {
+      const token = await waitForCaptcha(); if (!token) return;
+      const values = Object.fromEntries(new FormData(form).entries());
+      if (kind === 'coin') await api(`/api/admin/users/${form.dataset.userId}/coins`, { method: 'POST', body: { amount: Number(values.amount), reason: values.reason, captchaToken: token } });
+      if (kind === 'reply') await api(`/api/admin/tickets/${form.dataset.ticketId}/reply`, { method: 'POST', body: { reply: values.reply, status: values.status, captchaToken: token } });
+      if (kind === 'plan-edit') {
+        await api(`/api/admin/plans/${encodeURIComponent(form.dataset.key)}`, { method: 'PUT', body: {
+          name: values.name, priceIdr: Number(values.priceIdr), durationDays: Number(values.durationDays), maxServers: Number(values.maxServers),
+          cpu: Number(values.cpu), memoryMb: Number(values.memoryMb), diskMb: Number(values.diskMb), adFree: form.elements.adFree.checked, active: form.elements.active.checked, captchaToken: token
+        } });
+        toast('Paket disimpan.', 'success'); await loadPlans(); return;
+      }
+      toast(kind === 'coin' ? 'Saldo diperbarui dan tercatat.' : 'Balasan tiket terkirim.', 'success'); await refreshAll();
+    } catch (error) { toast(error.message, 'error'); }
+  });
+
+  $('#backup-download').addEventListener('click', async () => {
+    try {
+      const response = await fetch('/api/admin/backup', { headers: { 'X-CSRF-Token': state.csrf }, credentials: 'same-origin' });
+      if (!response.ok) throw new Error((await response.json()).error || 'Backup tidak dapat diunduh.');
+      const blob = await response.blob(); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = 'zapplink-backup.sqlite'; a.click(); URL.revokeObjectURL(url); toast('Backup diunduh.', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#backup-send').addEventListener('click', async () => {
+    try { await api('/api/admin/backup/send', { method: 'POST', body: {} }); toast('Backup dikirim ke chat admin Telegram.', 'success'); }
+    catch (error) { toast(error.message, 'error'); }
+  });
+  $('#admin-logout').addEventListener('click', async () => {
+    try { await api('/api/auth/logout', { method: 'POST', body: {} }); location.href = '/'; }
+    catch (error) { toast(error.message, 'error'); }
+  });
+  $('#captcha-cancel').addEventListener('click', () => captchaDialog.close());
+
+  async function init() {
+    try {
+      state.csrf = (await api('/api/csrf')).token;
+      state.config = await api('/api/config');
+      const session = await api('/api/me'); state.csrf = session.csrfToken || state.csrf;
+      if (session.user?.role !== 'admin') {
+        $('#admin-identity').textContent = 'Akses admin diperlukan';
+        $('.admin-wrap').innerHTML = '<section class="admin-box"><h2>Sesi administrator tidak tersedia</h2><p>Masuk menggunakan akun yang memiliki role admin untuk membuka halaman ini.</p><a class="button button-dark" href="/dashboard">Ke halaman akun</a></section>';
+        return;
+      }
+      $('#admin-identity').textContent = `Admin · ${session.user.username}`;
+      await refreshAll();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  init();
+})();
