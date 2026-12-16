@@ -38,3 +38,64 @@
 #antifarm-restrict-form { grid-template-columns: 110px 150px 1fr auto; }
 #tab-restore ~ #tab-antifarm, .admin-panel #antifarm-events .admin-table-wrap { margin-top: 6px; }
 @media (max-width: 780px) { #antifarm-config { grid-template-columns: repeat(3, 1fr); } #antifarm-restrict-form { grid-template-columns: 1fr 1fr; } }
+
+/* Admin layout refinements for compact screens */
+.admin-panel, .admin-box, .admin-record, .admin-table-wrap { min-width: 0; }
+.admin-title-actions { flex-wrap: wrap; }
+.admin-search input { min-width: 0; }
+.admin-reply > * { min-width: 0; max-width: 100%; }
+.admin-record-head > div { min-width: 0; }
+.admin-record-head small { overflow-wrap: anywhere; }
+.admin-table-wrap { overscroll-behavior-x: contain; }
+
+@media (max-width: 780px) {
+  .admin-wrap { width: min(94vw, 720px); margin-top: 24px; }
+  .admin-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .admin-panel-head { align-items: stretch; }
+  .admin-search { width: 100%; }
+  .admin-search input { flex: 1; min-height: 40px; font-size: 16px; }
+  .admin-search .mini-button { min-height: 40px; }
+  .admin-title-actions .button { min-height: 42px; }
+}
+
+@media (max-width: 560px) {
+  .admin-header { min-height: 62px; height: auto; padding: 9px 4vw; }
+  .admin-header-right { min-width: 0; }
+  #admin-identity { max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .admin-header-right .button { min-height: 40px; white-space: nowrap; }
+  .admin-wrap { width: 92vw; margin: 20px auto 40px; }
+  .admin-title { gap: 14px; margin-bottom: 16px; }
+  .admin-title h1 { font-size: clamp(2.15rem, 11vw, 3rem); }
+  .admin-title-actions { width: 100%; }
+  .admin-title-actions .button { flex: 1 1 145px; padding: 0 10px; font-size: .72rem; }
+  .admin-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 18px 0; }
+  .admin-kpi { min-width: 0; padding: 11px; }
+  .admin-kpi span { line-height: 1.35; }
+  .admin-kpi strong { font-size: 1.45rem; }
+  .admin-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+  .admin-tabs button { min-width: 0; min-height: 40px; padding: 6px 4px; font-size: .65rem; line-height: 1.2; }
+  .admin-panel { margin-top: 12px; padding: 12px; }
+  .admin-panel-head { gap: 10px; }
+  .admin-panel-head h2 { font-size: 1.25rem; }
+  .admin-reply { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .admin-reply textarea { grid-column: 1 / -1; font-size: 16px; }
+  .admin-reply input, .admin-reply select { min-height: 42px; font-size: 16px; }
+  .admin-reply button { min-height: 40px; }
+  .admin-record { padding: 12px; }
+  .admin-record-head { flex-wrap: wrap; }
+  .admin-record-body { overflow-wrap: anywhere; }
+  .admin-restore-grid { grid-template-columns: 1fr; }
+  #antifarm-config { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #antifarm-restrict-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  #antifarm-restrict-form [name="reason"] { grid-column: 1 / -1; }
+  #antifarm-restrict-form button { min-height: 40px; }
+  .admin-footer { gap: 6px; }
+}
+
+@media (max-width: 360px) {
+  .admin-header-right { gap: 5px; font-size: .58rem; }
+  .admin-header-right .button { padding: 0 8px; }
+  .admin-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-reply { grid-template-columns: 1fr; }
+  .admin-reply textarea { grid-column: auto; }
+}

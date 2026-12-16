@@ -73,6 +73,7 @@
       apiError.status = response.status;
       if (response.status === 401 && state.user) {
         state.user = null;
+        if (/^\/dashboard\/?$/.test(location.pathname)) history.replaceState({}, '', '/');
         showLanding();
       }
       throw apiError;
@@ -113,8 +114,11 @@
       state.user = session.user;
       applyTheme(state.user);
       setAdminVisibility(state.user);
-      if (state.user) await loadDashboard();
-      else if (location.pathname === '/dashboard') openAuth('login');
+      if (state.user && /^\/dashboard\/?$/.test(location.pathname)) await loadDashboard();
+      else {
+        showLanding();
+        if (!state.user && /^\/dashboard\/?$/.test(location.pathname)) openAuth('login');
+      }
       const authError = new URLSearchParams(location.search).get('authError');
       if (authError) toast(authError === 'discord_email' ? 'Discord tidak membagikan email terverifikasi.' : authError === 'telegram_invalid' ? 'Login Telegram tidak valid, batal, atau captcha sudah kedaluwarsa.' : authError === 'suspended' ? 'Akun ditangguhkan. Hubungi admin melalui kanal dukungan.' : 'Login Discord dibatalkan atau tidak dapat diverifikasi.', 'error');
     } catch (error) {
@@ -183,13 +187,14 @@
   }
 
   function showLanding() {
+    document.body.classList.remove('dashboard-route');
     $('#public-view').hidden = false;
     $('#dashboard-view').hidden = true;
-    $('#login-open').hidden = false;
-    $('#dashboard-link').hidden = true;
-    $('#coin-dashboard-link').textContent = 'Masuk untuk mulai →';
-    setAdminVisibility(null);
-    applyTheme(null);
+    $('#login-open').hidden = Boolean(state.user);
+    $('#dashboard-link').hidden = !state.user;
+    $('#coin-dashboard-link').textContent = state.user ? 'Buka dashboard →' : 'Masuk untuk mulai →';
+    setAdminVisibility(state.user);
+    applyTheme(state.user);
   }
 
   async function loadCaptcha(container, options = {}) {
@@ -252,6 +257,10 @@
   }
 
   function openAuth(mode = 'login') {
+    if (state.user) {
+      if (!/^\/dashboard\/?$/.test(location.pathname)) location.assign('/dashboard');
+      return;
+    }
     state.authMode = mode;
     setAuthMode(mode);
     if (!authDialog.open) authDialog.showModal();
@@ -321,6 +330,10 @@
       state.user = result.user; state.csrf = result.csrfToken || state.csrf;
       applyTheme(state.user); setAdminVisibility(state.user);
       authDialog.close(); toast(mode === 'register' ? 'Akun berhasil dibuat.' : 'Berhasil masuk.', 'success');
+      if (!/^\/dashboard\/?$/.test(location.pathname)) {
+        location.assign('/dashboard');
+        return;
+      }
       await loadDashboard();
     } catch (error) {
       toast(error.message, 'error');
@@ -450,16 +463,21 @@
       state.dashboard.autoDetect = Boolean(eggsResult.autoDetect);
       state.dashboard.catalog = catalogResult.items || [];
       state.dashboard.paymentCatalog = paymentCatalog.items || [];
+      document.body.classList.add('dashboard-route');
       $('#public-view').hidden = true;
       $('#dashboard-view').hidden = false;
       $('#login-open').hidden = true;
-      $('#dashboard-link').hidden = false;
+      $('#dashboard-link').hidden = true;
       renderDashboard(data);
       maybeTerms(data.user);
       installAd(data.user);
       scheduleAdblockProbe();
     } catch (error) {
-      if (error.status === 403) { state.user = null; showLanding(); }
+      if (error.status === 403) {
+        state.user = null;
+        if (/^\/dashboard\/?$/.test(location.pathname)) history.replaceState({}, '', '/');
+        showLanding();
+      }
       toast(error.message, 'error');
     }
   }
@@ -633,12 +651,25 @@
     if (event.target.closest('[data-close-terms]')) { finishTerms(false); return; }
     if (event.target.closest('#terms-accept')) { finishTerms($('#terms-hide').checked); return; }
     if (event.target.closest('[data-auth-tab]')) return setAuthMode(event.target.closest('[data-auth-tab]').dataset.authTab);
-    if (event.target.closest('#menu-toggle')) { $('.desktop-nav').classList.toggle('mobile-open'); return; }
+    if (event.target.closest('#menu-toggle')) {
+      const button = $('#menu-toggle');
+      const nav = $('.desktop-nav');
+      const open = nav.classList.toggle('mobile-open');
+      button.setAttribute('aria-expanded', String(open));
+      return;
+    }
+    if (event.target.closest('.desktop-nav a')) {
+      $('.desktop-nav').classList.remove('mobile-open');
+      $('#menu-toggle').setAttribute('aria-expanded', 'false');
+    }
     const action = event.target.closest('[data-action]');
     if (!action) return;
     try {
       if (action.dataset.action === 'logout') {
-        await api('/api/auth/logout', { method: 'POST', body: {} }); state.user = null; state.csrf = (await api('/api/csrf')).token; showLanding(); toast('Kamu sudah keluar.', 'success');
+        await api('/api/auth/logout', { method: 'POST', body: {} });
+        state.user = null;
+        location.assign('/');
+        return;
       }
       if (action.dataset.action === 'copy-referral') {
         await navigator.clipboard.writeText($('#referral-link').value); toast('Tautan referral disalin.', 'success');
