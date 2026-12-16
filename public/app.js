@@ -480,8 +480,10 @@
     const format = String(ads?.format || 'auto').toLowerCase();
     if (format !== 'auto') return format;
     const url = String(ads?.scriptUrl || '');
-    if (/invoke\.js/i.test(url) && ads?.zoneId) return 'invoke';
-    return 'script';
+    // invoke.js (popunder/social bar/in-page push) tidak memakai atOptions.
+    if (/invoke\.js/i.test(url)) return 'invoke';
+    // URL zona spesifik (mis. https://domain/22/<key>) + zoneId -> display banner (atOptions + script zona).
+    return ads?.zoneId ? 'banner' : 'script';
   }
   function installAd(user) {
     const slot = $('#ad-slot');
@@ -492,16 +494,17 @@
     const scriptUrl = ads.scriptUrl;
     try { if (new URL(scriptUrl).protocol !== 'https:') return; } catch { return; }
     const format = adFormat(ads);
+    const effective = format;
     const mount = document.createElement('div');
     mount.className = 'ad-mount';
-    mount.dataset.format = format;
-    if ((format === 'banner' || format === 'native') && ads.zoneId) {
-      // Format Display Banner / Native Banner Adsterra: butuh global atOptions sebelum invoke.js.
+    mount.dataset.format = effective;
+    if ((effective === 'banner' || effective === 'native') && ads.zoneId) {
+      // Format Display Banner / Native Banner Adsterra: butuh global atOptions sebelum script zona dimuat.
       window.atOptions = {
         key: ads.zoneId,
-        format: format === 'native' ? 'native' : 'iframe',
-        height: Number(ads.height) || (format === 'native' ? 250 : 90),
-        width: Number(ads.width) || (format === 'native' ? 300 : 728),
+        format: effective === 'native' ? 'native' : 'iframe',
+        height: Number(ads.height) || (effective === 'native' ? 250 : 90),
+        width: Number(ads.width) || (effective === 'native' ? 300 : 728),
         params: {}
       };
     }
@@ -509,8 +512,7 @@
     script.async = true;
     script.src = scriptUrl;
     script.referrerPolicy = 'no-referrer';
-    if (format === 'script' && ads.zoneId) script.dataset.zone = ads.zoneId;
-    if (format === 'invoke' && ads.zoneId) script.dataset.cfasync = 'false';
+    if (effective === 'invoke') script.dataset.cfasync = 'false';
     script.onerror = () => { state.adBlockProbeFailed = true; window.Zapp?.scheduleAdblockCheck?.(); };
     mount.append(script);
     slot.append(mount);
