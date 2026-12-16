@@ -595,6 +595,13 @@ async function listSubusers(identifier) {
 /** Verify owner/subuser access against the configured panel, repairing missing subuser access only for linked app servers. */
 async function assertServerAccess(serverResult, identity, { ownerId = 0, identifier = null, repairSubuser = false } = {}) {
   const server = attrs(serverResult);
+  const expectedIdentifier = String(identifier || '').trim().toLowerCase();
+  const actualIdentifier = String(server.identifier || '').trim().toLowerCase();
+  if (expectedIdentifier && expectedIdentifier !== actualIdentifier) {
+    const error = new PteroError('ID server Pterodactyl tidak cocok dengan server yang tercatat di akun ini.', 403);
+    error.code = 'PTERO_SERVER_ACCESS_DENIED';
+    throw error;
+  }
   const rawOwner = server.user ?? server.owner_id ?? server.user_id;
   const serverOwnerId = Number(typeof rawOwner === 'object' ? rawOwner?.id : rawOwner);
   const panelUserId = Number(identity?.id);
@@ -615,7 +622,7 @@ async function assertServerAccess(serverResult, identity, { ownerId = 0, identif
     const hasAccess = () => subusers.some((subuser) => String(subuser.email || '').trim().toLowerCase() === email);
     if (hasAccess()) return server;
 
-    if (repairSubuser) {
+    if (repairSubuser && expectedIdentifier && actualIdentifier === expectedIdentifier) {
       try {
         await createSubuser(serverIdentifier, email, SUBUSER_PERMISSIONS.map(([permission]) => permission));
         return server;

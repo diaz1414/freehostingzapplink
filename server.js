@@ -516,11 +516,16 @@ app.post('/api/account/credentials', security.requireAuth, security.captchaRequi
 
 app.get('/api/dashboard', security.requireAuth, asyncRoute(async (req, res) => {
   const panelAccess = new Map();
+  let panelSyncError = '';
   if (ptero.configured()) {
     let identity = null;
     try { identity = await helpers.ensurePanelIdentity(req.user.id); }
-    catch (error) { console.error('Sinkronisasi akun Pterodactyl gagal:', error.message); }
+    catch (error) {
+      panelSyncError = error.message;
+      console.error('Sinkronisasi akun Pterodactyl gagal:', error.message);
+    }
     const owned = db.prepare('SELECT * FROM servers WHERE user_id=? AND status != ?').all(req.user.id, 'missing_grace_period');
+    if (!identity && owned.length && !panelSyncError) panelSyncError = 'Tambahkan email akun agar akun panel dapat diverifikasi.';
     for (const server of owned) {
       if (!identity) { panelAccess.set(server.id, 'unverified'); continue; }
       try {
@@ -547,6 +552,7 @@ app.get('/api/dashboard', security.requireAuth, asyncRoute(async (req, res) => {
   }
   const data = rewards.dashboardData(req.user.id);
   if (panelAccess.size) data.servers = data.servers.map((server) => ({ ...server, panel_access: panelAccess.get(server.id) }));
+  data.panel_sync_error = panelSyncError;
   const me = helpers.mePayload(req.user.id);
   const identity = antifarm.resolveIdentity(req);
   const userRow = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
