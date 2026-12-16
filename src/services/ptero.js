@@ -37,10 +37,11 @@ async function request(method, endpoint, body) {
   if (!response.ok) {
     const detail = data?.errors?.map((item) => item.detail || item.code).filter(Boolean).join('; ');
     const rawMessage = detail || data?.error || '';
+    const endpointPath = String(endpoint).split('?')[0];
     const message = response.status === 401 || /unauthenticated/i.test(rawMessage)
-      ? 'Pterodactyl menolak PTERO_APP_KEY. Buat Application API key baru (biasanya diawali ptla_) dan perbarui nilainya di environment hosting.'
+      ? `Pterodactyl menolak PTERO_APP_KEY untuk ${method} ${endpointPath}. Pastikan nilainya adalah Application API key ptla_ dari panel yang sama dengan PTERO_URL, lalu restart aplikasi.`
       : response.status === 403
-        ? 'PTERO_APP_KEY tidak memiliki izin Application API yang diperlukan untuk membaca server, node, atau allocation.'
+        ? `PTERO_APP_KEY tidak diizinkan untuk ${method} ${endpointPath}.${rawMessage ? ` Detail panel: ${rawMessage.slice(0, 240)}` : ''} Pastikan key terbaru sudah dipasang di environment hosting dan aplikasi sudah direstart.`
         : rawMessage || `Pterodactyl menolak permintaan (${response.status}).`;
     throw new PteroError(message, response.status, data);
   }
