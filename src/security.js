@@ -72,23 +72,15 @@ function constantTimeString(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-function captchaImage(code) {
-  const escaped = code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const bars = Array.from({ length: 6 }, (_, i) => `<path d="M${i * 41} ${8 + (i * 19) % 55}l62 ${18 - (i * 7) % 39}" stroke="#c6bdac" stroke-width="1"/>`).join('');
-  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="250" height="72" viewBox="0 0 250 72"><rect width="250" height="72" rx="8" fill="#f2eddf"/>${bars}<text x="20" y="49" font-family="monospace" font-size="31" font-weight="700" letter-spacing="8" fill="#1e2923">${escaped}</text></svg>`)}`;
-}
-
 async function createCaptcha(req) {
   if (config.captcha.mode === 'turnstile') return { mode: 'turnstile', siteKey: config.captcha.siteKey };
-  const a = crypto.randomInt(2, 10);
-  const b = crypto.randomInt(1, 9);
-  const operation = crypto.randomInt(0, 3);
-  const question = operation === 0 ? `${a} + ${b}` : operation === 1 ? `${a} - ${b}` : `${a} × ${b}`;
-  const answer = operation === 0 ? a + b : operation === 1 ? a - b : a * b;
-  const code = crypto.randomBytes(3).toString('hex').slice(0, 5).toUpperCase();
-  req.session.captchaChallenge = { question: `Berapa hasil ${question}?`, answer: String(answer), code, expires: Date.now() + 5 * 60 * 1000 };
+  const a = crypto.randomInt(1, 6);
+  const b = crypto.randomInt(1, 6);
+  const question = `${a} + ${b}`;
+  const answer = a + b;
+  req.session.captchaChallenge = { question: `Berapa hasil ${question}?`, answer: String(answer), expires: Date.now() + 5 * 60 * 1000 };
   await new Promise((resolve) => req.session.save(resolve));
-  return { mode: 'custom', question: req.session.captchaChallenge.question, image: captchaImage(code), expiresIn: 300 };
+  return { mode: 'custom', question: req.session.captchaChallenge.question, expiresIn: 300 };
 }
 
 async function verifyCaptcha(req, token) {
@@ -105,13 +97,17 @@ async function verifyCaptcha(req, token) {
   delete req.session.captchaChallenge;
   if (!challenge || challenge.expires < Date.now()) return false;
   const supplied = String(token || '').trim().toUpperCase();
-  return constantTimeString(supplied, challenge.answer) || constantTimeString(supplied, challenge.code);
+  return constantTimeString(supplied, challenge.answer);
 }
 
 function captchaRequired(req, res, next) {
-  verifyCaptcha(req, req.body?.captchaToken || req.get('x-captcha-token')).then((ok) => {
-    if (!ok) return res.status(400).json({ error: 'Captcha belum benar atau sudah kedaluwarsa. Muat captcha baru.' });
-    next();
+  if (Number(req.session?.captchaVerifiedUntil || 0) > Date.now()) return next();
+  const token = req.body?.captchaToken || req.get('x-captcha-token');
+  if (!token) return res.status(428).json({ code: 'CAPTCHA_REQUIRED', error: 'Selesaikan verifikasi singkat untuk melanjutkan.' });
+  verifyCaptcha(req, token).then((ok) => {
+    if (!ok) return res.status(400).json({ code: 'CAPTCHA_INVALID', error: 'Jawaban captcha belum benar atau sudah kedaluwarsa. Coba lagi.' });
+    req.session.captchaVerifiedUntil = Date.now() + 10 * 60 * 1000;
+    req.session.save((error) => error ? next(error) : next());
   }).catch(next);
 }
 

@@ -88,6 +88,29 @@ const ticketImageUpload = multer({
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
+
+const EGG_SELECTION_SETTING = 'ptero.allowed_egg_ids';
+let panelEggCache = { expiresAt: 0, eggs: [] };
+function getEggSelection() {
+  const row = db.prepare('SELECT value FROM app_settings WHERE key=?').get(EGG_SELECTION_SETTING);
+  if (!row) return null;
+  try {
+    const values = JSON.parse(row.value);
+    if (!Array.isArray(values)) return null;
+    return [...new Set(values.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  } catch { return null; }
+}
+async function getPanelEggs() {
+  if (panelEggCache.expiresAt > Date.now()) return panelEggCache.eggs;
+  const eggs = await ptero.listAllowedEggs();
+  panelEggCache = { expiresAt: Date.now() + 30_000, eggs };
+  return eggs;
+}
+async function getDeployableEggs() {
+  const available = await getPanelEggs();
+  const selected = getEggSelection();
+  return selected === null ? available : available.filter((egg) => selected.includes(Number(egg.id)));
+}
 function apiError(res, error) {
   const status = Number(error.status) || 500;
   const message = status >= 500 && !(error.name === 'PteroError') ? 'Terjadi kendala pada server. Coba kembali beberapa saat lagi.' : error.message;
@@ -126,9 +149,11 @@ function signTelegram(payload) {
   return security.constantTimeString(expected, hash) && Number(payload.auth_date) > Date.now() / 1000 - 300;
 }
 function startSession(req, user) {
+  const captchaVerifiedUntil = Number(req.session?.captchaVerifiedUntil || 0);
   return new Promise((resolve, reject) => req.session.regenerate((error) => {
     if (error) return reject(error);
     req.session.userId = user.id;
+    if (captchaVerifiedUntil > Date.now()) req.session.captchaVerifiedUntil = captchaVerifiedUntil;
     req.session.csrfToken = crypto.randomBytes(32).toString('hex');
     req.session.deviceInfo = { ua: String(req.get('user-agent') || '').slice(0, 160), ipHash: antifarm.resolveIdentity(req).ipHash.slice(0, 16) };
     req.session.save((saveError) => saveError ? reject(saveError) : resolve());
@@ -371,7 +396,7 @@ async function settleReferral(req, user) {
   rewards.completeReferral(user.id);
 }
 
-app.post('/api/auth/register', security.authLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
+app.post('/api/auth/register', security.captchaRequired, security.authLimiter, asyncRoute(async (req, res) => {
   const username = String(req.body?.username || '').trim();
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
@@ -396,7 +421,7 @@ app.post('/api/auth/register', security.authLimiter, security.captchaRequired, a
   res.status(201).json(sessionPayload(req, user));
 }));
 
-app.post('/api/auth/login', security.authLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
+app.post('/api/auth/login', security.captchaRequired, security.authLimiter, asyncRoute(async (req, res) => {
   const identity = String(req.body?.identity || '').trim();
   const password = String(req.body?.password || '');
   const user = db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE').get(identity, identity);
@@ -412,7 +437,7 @@ app.post('/api/auth/logout', (req, res) => req.session.destroy(() => {
   res.json({ ok: true });
 }));
 
-app.post('/api/auth/discord/start', security.authLimiter, security.captchaRequired, (req, res) => {
+app.post('/api/auth/discord/start', security.captchaRequired, security.authLimiter, (req, res) => {
   if (!config.discord.clientId || !config.discord.clientSecret || !config.discord.redirectUri) return res.status(503).json({ error: 'Discord OAuth belum dikonfigurasi.' });
   const state = crypto.randomBytes(24).toString('hex');
   req.session.discordState = state;
@@ -452,7 +477,7 @@ app.get('/api/auth/discord/callback', asyncRoute(async (req, res) => {
   res.redirect('/');
 }));
 
-app.post('/api/auth/telegram/prepare', security.authLimiter, security.captchaRequired, (req, res) => {
+app.post('/api/auth/telegram/prepare', security.captchaRequired, security.authLimiter, (req, res) => {
   if (!config.telegram.botUsername) return res.status(503).json({ error: 'Login Telegram belum dikonfigurasi.' });
   req.session.telegramState = crypto.randomBytes(24).toString('hex');
   req.session.telegramCaptchaAt = Date.now();
@@ -476,7 +501,7 @@ app.get('/api/auth/telegram/callback', asyncRoute(async (req, res) => {
   res.redirect('/');
 }));
 
-app.post('/api/auth/telegram', security.authLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
+app.post('/api/auth/telegram', security.captchaRequired, security.authLimiter, asyncRoute(async (req, res) => {
   const payload = req.body?.auth || {};
   if (!signTelegram(payload)) return res.status(401).json({ error: 'Login Telegram tidak valid atau sudah kedaluwarsa.' });
   let user = db.prepare('SELECT * FROM users WHERE telegram_id=?').get(String(payload.id));
@@ -590,8 +615,9 @@ app.post('/api/attendance/claim', security.requireAuth, security.actionLimiter, 
 }));
 
 app.get('/api/eggs', security.requireAuth, asyncRoute(async (req, res) => {
-  if (!ptero.configured()) return res.json({ eggs: [], runtimes: [], configured: false, autoDetect: !config.ptero.allowedEggs.length });
-  const eggs = await ptero.listAllowedEggs();
+  const selectionConfigured = getEggSelection() !== null;
+  if (!ptero.configured()) return res.json({ eggs: [], runtimes: [], configured: false, autoDetect: !config.ptero.allowedEggs.length && !selectionConfigured });
+  const eggs = await getDeployableEggs();
   // Kelompokkan egg berdasarkan runtime (Node.js, Python, Bun, dll) untuk pemilih deploy.
   const groups = new Map();
   for (const egg of eggs) {
@@ -601,7 +627,30 @@ app.get('/api/eggs', security.requireAuth, asyncRoute(async (req, res) => {
   }
   const priority = ['nodejs', 'python', 'bun', 'go', 'java', 'php', 'ruby', 'dotnet', 'rust', 'generic', 'other'];
   const runtimes = [...groups.values()].sort((a, b) => priority.indexOf(a.key) - priority.indexOf(b.key));
-  res.json({ eggs, runtimes, configured: true, autoDetect: !config.ptero.allowedEggs.length, defaultEggId: config.ptero.eggId || null });
+  const configuredDefault = eggs.some((egg) => Number(egg.id) === Number(config.ptero.eggId)) ? config.ptero.eggId : null;
+  res.json({ eggs, runtimes, configured: true, autoDetect: !config.ptero.allowedEggs.length && !selectionConfigured, defaultEggId: configuredDefault || eggs[0]?.id || null });
+}));
+
+app.get('/api/admin/eggs', security.requireAdmin, asyncRoute(async (req, res) => {
+  if (!ptero.configured()) return res.json({ eggs: [], selectedEggIds: [], selectionConfigured: getEggSelection() !== null, configured: false });
+  const eggs = await getPanelEggs();
+  const saved = getEggSelection();
+  const selectedEggIds = saved === null ? eggs.map((egg) => Number(egg.id)) : saved.filter((id) => eggs.some((egg) => Number(egg.id) === id));
+  res.json({ eggs, selectedEggIds, selectionConfigured: saved !== null, configured: true, environmentAllowlist: config.ptero.allowedEggs });
+}));
+
+app.put('/api/admin/eggs', security.requireAdmin, security.captchaRequired, asyncRoute(async (req, res) => {
+  if (!ptero.configured()) return res.status(503).json({ error: 'Pterodactyl belum dikonfigurasi.' });
+  if (!Array.isArray(req.body?.eggIds)) return res.status(400).json({ error: 'Pilih daftar egg yang valid.' });
+  const selectedIds = [...new Set(req.body.eggIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  const available = await getPanelEggs();
+  if (selectedIds.some((id) => !available.some((egg) => Number(egg.id) === id))) {
+    return res.status(400).json({ error: 'Daftar egg memuat egg yang tidak tersedia atau dibatasi konfigurasi server.' });
+  }
+  db.prepare(`INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP`)
+    .run(EGG_SELECTION_SETTING, JSON.stringify(selectedIds));
+  res.json({ ok: true, selectedEggIds: selectedIds });
 }));
 
 async function pteroIdentity(user) {
@@ -615,7 +664,7 @@ app.post('/api/servers', security.requireAuth, security.actionLimiter, security.
   const eggId = Number(req.body?.eggId || config.ptero.eggId);
   // Egg divalidasi terhadap daftar yang benar-benar ada di panel (auto-detect bila PTERO_ALLOWED_EGGS kosong).
   if (!eggId) return res.status(400).json({ error: 'Pilih runtime yang ingin di-deploy terlebih dahulu.' });
-  const availableEggs = await ptero.listAllowedEggs();
+  const availableEggs = await getDeployableEggs();
   if (!availableEggs.some((egg) => Number(egg.id) === eggId)) return res.status(400).json({ error: 'Runtime/egg ini tidak tersedia di panel.' });
   const reservationId = crypto.randomUUID();
   const reserve = db.transaction(() => {
@@ -699,7 +748,7 @@ app.post('/api/servers/:id/egg', security.requireAuth, security.actionLimiter, s
   const server = await helpers.ownedPanelServer(req.user.id, req.params.id);
   if (!server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   const eggId = Number(req.body?.eggId);
-  const availableEggs = await ptero.listAllowedEggs();
+  const availableEggs = await getDeployableEggs();
   if (!availableEggs.some((egg) => Number(egg.id) === eggId)) return res.status(400).json({ error: 'Runtime/egg ini tidak tersedia di panel.' });
   if (req.body?.confirmDataReset !== true) return res.status(400).json({ error: 'Konfirmasi risiko pemasangan ulang diperlukan.' });
   await ptero.updateStartup(server.ptero_server_id, eggId);

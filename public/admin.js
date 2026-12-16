@@ -2,7 +2,7 @@
   'use strict';
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { csrf: '', config: null, tab: 'users', tickets: [], activeTicketId: null, adminId: null, ticketPollTimer: null, ticketScrollTop: 0, ticketNearBottom: true };
+  const state = { csrf: '', config: null, tab: 'users', tickets: [], activeTicketId: null, adminId: null, ticketPollTimer: null, ticketScrollTop: 0, ticketNearBottom: true, eggSettings: null };
   const captchaDialog = $('#admin-captcha');
   const captchaForm = $('#admin-captcha-form');
 
@@ -12,17 +12,34 @@
   function toast(message, kind = '') {
     const node = document.createElement('div'); node.className = `toast ${kind}`; node.textContent = message; $('#toast-region').append(node); setTimeout(() => node.remove(), 5000);
   }
-  async function api(url, options = {}) {
+  async function api(url, options = {}, captchaRetried = false) {
     const method = (options.method || 'GET').toUpperCase();
     const headers = new Headers(options.headers || {}); headers.set('Accept', 'application/json');
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && state.csrf) headers.set('X-CSRF-Token', state.csrf);
-    let body = options.body;
+    const requestBody = options.body;
+    let body = requestBody;
     if (body && !(body instanceof FormData) && typeof body !== 'string') { headers.set('Content-Type', 'application/json'); body = JSON.stringify(body); }
     if (body instanceof FormData && body.has('captchaToken')) headers.set('X-Captcha-Token', body.get('captchaToken'));
     const response = await fetch(url, { ...options, method, headers, body, credentials: 'same-origin' });
     const json = (response.headers.get('content-type') || '').includes('application/json');
     const result = json ? await response.json() : await response.text();
-    if (!response.ok) throw new Error(typeof result === 'object' ? result.error : result || 'Permintaan gagal.');
+    if (!response.ok) {
+      if (!captchaRetried && typeof result === 'object' && result?.code === 'CAPTCHA_REQUIRED') {
+        const captchaToken = await waitForCaptcha();
+        if (!captchaToken) return null;
+        let retryBody;
+        if (requestBody instanceof FormData) {
+          retryBody = new FormData();
+          for (const [key, value] of requestBody.entries()) retryBody.append(key, value);
+          retryBody.set('captchaToken', captchaToken);
+        } else if (typeof requestBody === 'string') {
+          try { retryBody = { ...JSON.parse(requestBody), captchaToken }; }
+          catch { retryBody = requestBody; }
+        } else retryBody = { ...(requestBody || {}), captchaToken };
+        return api(url, { ...options, body: retryBody }, true);
+      }
+      throw new Error(typeof result === 'object' ? result.error : result || 'Permintaan gagal.');
+    }
     return result;
   }
 
@@ -39,10 +56,10 @@
         const challenge = await api('/api/captcha');
         if (challenge.mode === 'custom') {
           const wrap = document.createElement('div'); wrap.className = 'captcha-custom';
-          const image = document.createElement('img'); image.src = challenge.image; image.alt = 'Kode verifikasi';
           const question = document.createElement('p'); question.className = 'captcha-question'; question.textContent = challenge.question;
-          const input = document.createElement('input'); input.autocomplete = 'off'; input.placeholder = 'Jawaban'; input.setAttribute('aria-label', 'Jawaban captcha');
-          wrap.append(image, question, input); container.append(wrap); button.disabled = false;
+          const input = document.createElement('input'); input.autocomplete = 'off'; input.inputMode = 'numeric'; input.maxLength = 2; input.required = true; input.placeholder = 'Jawaban'; input.setAttribute('aria-label', 'Jawaban captcha');
+          input.addEventListener('input', () => { button.disabled = !input.value.trim(); });
+          wrap.append(question, input); container.append(wrap); button.disabled = true;
         } else {
           if (!challenge.siteKey) throw new Error('Turnstile belum dikonfigurasi.');
           let script = $('script[data-turnstile]');
@@ -131,7 +148,24 @@
     const { payments } = await api('/api/admin/payments');
     $('#payments-list').innerHTML = payments.length ? payments.map((payment) => `<article class="admin-record"><div class="admin-record-head"><div><strong>${esc(payment.id)} · ${esc(money(payment.amount_idr))}</strong><small>${esc(payment.username)} · ${esc(payment.email || 'tanpa email')} · ${esc(date(payment.created_at))}</small></div><span class="status-badge ${payment.status === 'paid' ? '' : 'status-warn'}">${esc(payment.status)}</span></div><div class="admin-record-body">Produk: ${esc(payment.kind)}${payment.proof_path ? `\nBukti pembayaran: tersedia` : '\nBukti pembayaran: belum ada'}</div><div class="admin-payment-actions">${payment.proof_path ? `<a class="mini-button" href="/api/admin/payments/${encodeURIComponent(payment.id)}/proof" target="_blank" rel="noopener">Lihat bukti <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}${['pending','manual_review'].includes(payment.status) ? `<button class="mini-button" data-action="approve-payment" data-id="${esc(payment.id)}">Setujui</button><button class="mini-button danger" data-action="reject-payment" data-id="${esc(payment.id)}">Tolak</button>` : ''}</div></article>`).join('') : '<div class="empty-state">Belum ada tagihan.</div>';
   }
-  async function refreshAll() { await Promise.all([refreshSummary(), loadUsers($('#user-search input')?.value || ''), loadTickets(), loadPayments(), loadAntifarm()]); }
+  async function loadEggSettings() {
+    const data = await api('/api/admin/eggs');
+    state.eggSettings = data;
+    const note = $('#egg-settings-note');
+    if (!data.configured) {
+      note.textContent = 'Pterodactyl belum dikonfigurasi, jadi daftar egg belum bisa dibaca.';
+      $('#egg-settings-list').innerHTML = '<div class="empty-state">Hubungkan panel Pterodactyl terlebih dahulu.</div>';
+      return;
+    }
+    const count = (data.selectedEggIds || []).length;
+    note.textContent = data.selectionConfigured
+      ? `${count} egg dipilih. Perubahan ini langsung berlaku di formulir deploy user.`
+      : 'Belum ada pilihan admin tersimpan. Semua egg yang tersedia saat ini dipilih otomatis.';
+    if (data.environmentAllowlist?.length) note.textContent += ` Daftar dibatasi juga oleh PTERO_ALLOWED_EGGS (${data.environmentAllowlist.join(', ')}).`;
+    const selected = new Set((data.selectedEggIds || []).map(Number));
+    const eggs = data.eggs || [];
+    $('#egg-settings-list').innerHTML = eggs.length ? eggs.map((egg) => `<label class="admin-egg-option"><input type="checkbox" name="eggIds" value="${Number(egg.id)}" ${selected.has(Number(egg.id)) ? 'checked' : ''}><span><strong>${esc(egg.name)}</strong><small>${esc(egg.nest || 'Nest tidak diketahui')} · ${esc(egg.runtime?.label || 'Lainnya')}${egg.image ? ` · ${esc(String(egg.image).split('/').pop())}` : ''}</small></span></label>`).join('') : '<div class="empty-state">Panel belum memiliki egg yang bisa dipakai.</div>';
+  }
 
   async function refreshAll() { await Promise.all([refreshSummary(), loadUsers($('#user-search input')?.value || ''), loadTickets(), loadPayments(), loadAntifarm(), loadPlans()]); }
 
@@ -178,6 +212,7 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
     if (tab) {
       showTab(tab.dataset.tab);
       if (tab.dataset.tab === 'tickets') loadTickets().catch((error) => toast(error.message, 'error'));
+      if (tab.dataset.tab === 'eggs') loadEggSettings().catch((error) => toast(error.message, 'error'));
       return;
     }
     const ticketSelect = event.target.closest('[data-admin-ticket-select]');
@@ -200,28 +235,42 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
         await Promise.all([refreshSummary(), loadTickets()]);
         return;
       }
-      const captchaToken = await waitForCaptcha(); if (!captchaToken) return;
       let endpoint;
-      let body = { captchaToken };
+      let body = {};
       if (action.dataset.action === 'approve-payment') endpoint = `/api/admin/payments/${encodeURIComponent(action.dataset.id)}/approve`;
       else if (action.dataset.action === 'reject-payment') endpoint = `/api/admin/payments/${encodeURIComponent(action.dataset.id)}/reject`;
       else if (action.dataset.action === 'user-status') { endpoint = `/api/admin/users/${encodeURIComponent(action.dataset.id)}/status`; body.status = action.dataset.status; }
       else if (action.dataset.action === 'antifarm-lift') endpoint = `/api/admin/antifarm/restrictions/${encodeURIComponent(action.dataset.id)}/lift`;
       else if (action.dataset.action === 'match-event') endpoint = `/api/admin/payment-events/${encodeURIComponent(action.dataset.id)}/match`;
       const result = await api(endpoint, { method: 'POST', body });
+      if (!result) return;
       toast(action.dataset.action === 'approve-payment' ? 'Pembayaran disetujui.' : action.dataset.action === 'reject-payment' ? 'Pembayaran ditolak.' : action.dataset.action === 'antifarm-lift' ? 'Pembatasan dicabut.' : action.dataset.action === 'match-event' ? 'Event dicocokkan dan pembayaran diproses.' : action.dataset.status === 'active' ? 'Akun dipulihkan.' : 'Akun ditangguhkan.', 'success'); await refreshAll();
     } catch (error) { toast(error.message, 'error'); }
   });
 
   document.addEventListener('submit', async (event) => {
     const form = event.target;
+    if (form.id === 'egg-settings-form') {
+      event.preventDefault();
+      const eggIds = $$('input[name="eggIds"]:checked', form).map((input) => Number(input.value));
+      const button = $('button[type="submit"]', form);
+      button.disabled = true;
+      try {
+        const result = await api('/api/admin/eggs', { method: 'PUT', body: { eggIds } });
+        if (!result) return;
+        toast(`Pilihan egg disimpan. ${result.selectedEggIds.length} egg tersedia untuk user.`, 'success');
+        await loadEggSettings();
+      } catch (error) { toast(error.message, 'error'); }
+      finally { button.disabled = false; }
+      return;
+    }
     if (form.id === 'user-search') { event.preventDefault(); return loadUsers(new FormData(form).get('q') || '').catch((e) => toast(e.message, 'error')); }
     if (form.id === 'antifarm-restrict-form') {
       event.preventDefault();
-      const token = await waitForCaptcha(); if (!token) return;
       const values = Object.fromEntries(new FormData(form).entries());
       try {
-        await api('/api/admin/antifarm/restrict', { method: 'POST', body: { userId: Number(values.userId), scope: values.scope, reason: values.reason, captchaToken: token } });
+        const result = await api('/api/admin/antifarm/restrict', { method: 'POST', body: { userId: Number(values.userId), scope: values.scope, reason: values.reason } });
+        if (!result) return;
         toast('Pembatasan dipasang.', 'success'); form.reset(); await loadAntifarm();
       } catch (error) { toast(error.message, 'error'); }
       return;
@@ -231,11 +280,10 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
       const data = new FormData(form);
       if (!data.get('confirm')) return toast('Konfirmasi pemulihan data terlebih dahulu.', 'error');
       data.delete('confirm');
-      const token = await waitForCaptcha(); if (!token) return;
-      data.append('captchaToken', token);
       const button = $('button[type="submit"]', form); button.disabled = true; button.textContent = 'Memeriksa panel dan memulihkan…';
       try {
         const result = await api('/api/admin/restore', { method: 'POST', body: data });
+        if (!result) return;
         $('#restore-status').hidden = false;
         $('#restore-status').textContent = `Restore selesai. ${result.users} pengguna, ${result.servers} server, ${result.ledger} catatan saldo, ${result.tickets} tiket, dan ${result.payments} tagihan diproses; ${result.missing} server tidak ditemukan dan masuk masa tenggang ${result.gracePeriodDays} hari.`;
         toast('Restore selesai.', 'success'); await refreshAll();
@@ -245,10 +293,10 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
     }
     if (form.id === 'plan-activate-form') {
       event.preventDefault();
-      const token = await waitForCaptcha(); if (!token) return;
       const values = Object.fromEntries(new FormData(form).entries());
       try {
-        await api(`/api/admin/plans/${encodeURIComponent(values.planKey)}/activate`, { method: 'POST', body: { userId: Number(values.userId), captchaToken: token } });
+        const result = await api(`/api/admin/plans/${encodeURIComponent(values.planKey)}/activate`, { method: 'POST', body: { userId: Number(values.userId) } });
+        if (!result) return;
         toast('Paket diaktifkan untuk user.', 'success'); form.reset(); await loadPlans();
       } catch (error) { toast(error.message, 'error'); }
       return;
@@ -269,15 +317,15 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
       return;
     }
     try {
-      const token = await waitForCaptcha(); if (!token) return;
       const values = Object.fromEntries(new FormData(form).entries());
-      if (kind === 'coin') await api(`/api/admin/users/${form.dataset.userId}/coins`, { method: 'POST', body: { amount: Number(values.amount), reason: values.reason, captchaToken: token } });
-      if (kind === 'reply') await api(`/api/admin/tickets/${form.dataset.ticketId}/reply`, { method: 'POST', body: { reply: values.reply, status: values.status, captchaToken: token } });
+      if (kind === 'coin') { const result = await api(`/api/admin/users/${form.dataset.userId}/coins`, { method: 'POST', body: { amount: Number(values.amount), reason: values.reason } }); if (!result) return; }
+      if (kind === 'reply') { const result = await api(`/api/admin/tickets/${form.dataset.ticketId}/reply`, { method: 'POST', body: { reply: values.reply, status: values.status } }); if (!result) return; }
       if (kind === 'plan-edit') {
-        await api(`/api/admin/plans/${encodeURIComponent(form.dataset.key)}`, { method: 'PUT', body: {
+        const result = await api(`/api/admin/plans/${encodeURIComponent(form.dataset.key)}`, { method: 'PUT', body: {
           name: values.name, priceIdr: Number(values.priceIdr), durationDays: Number(values.durationDays), maxServers: Number(values.maxServers),
-          cpu: Number(values.cpu), memoryMb: Number(values.memoryMb), diskMb: Number(values.diskMb), adFree: form.elements.adFree.checked, active: form.elements.active.checked, captchaToken: token
+          cpu: Number(values.cpu), memoryMb: Number(values.memoryMb), diskMb: Number(values.diskMb), adFree: form.elements.adFree.checked, active: form.elements.active.checked
         } });
+        if (!result) return;
         toast('Paket disimpan.', 'success'); await loadPlans(); return;
       }
       toast(kind === 'coin' ? 'Saldo diperbarui dan tercatat.' : 'Balasan tiket terkirim.', 'success'); await refreshAll();
@@ -291,6 +339,8 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
       const blob = await response.blob(); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = 'zapplink-backup.sqlite'; a.click(); URL.revokeObjectURL(url); toast('Backup diunduh.', 'success');
     } catch (error) { toast(error.message, 'error'); }
   });
+  $('#egg-select-all').addEventListener('click', () => $$('#egg-settings-list input[name="eggIds"]').forEach((input) => { input.checked = true; }));
+  $('#egg-select-none').addEventListener('click', () => $$('#egg-settings-list input[name="eggIds"]').forEach((input) => { input.checked = false; }));
   $('#backup-send').addEventListener('click', async () => {
     try { await api('/api/admin/backup/send', { method: 'POST', body: {} }); toast('Backup dikirim ke chat admin Telegram.', 'success'); }
     catch (error) { toast(error.message, 'error'); }

@@ -149,11 +149,11 @@ h1, h2, h3, p { margin-top: 0; }
 .stack-form input, .field, .stack-form select { width: 100%; min-height: 42px; padding: 9px 11px; border: 1px solid #9da49a; border-radius: 2px; outline: none; background: #fbfaf5; color: var(--ink); font-size: .79rem; }
 .stack-form input:focus, .field:focus, .stack-form select:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 2px #25483a22; }
 .stack-form small { color: #788078; font-size: .64rem; font-weight: 450; }
-.auth-captcha { min-height: 100px; padding: 9px; border: 1px dashed #a8aca2; background: #eeeadf; }
-.captcha-custom { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; align-items: center; }
-.captcha-custom img { width: 100%; height: 58px; object-fit: contain; border: 1px solid #c6c0b4; background: #f2eddf; }
+.auth-captcha { display: none; }
+.captcha-custom { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
 .captcha-question { margin: 0; color: #4e5b51; font-size: .69rem; font-weight: 700; }
-.captcha-custom input { min-height: 36px; grid-column: span 2; }
+.captcha-custom input { min-height: 38px; grid-column: 1 / -1; padding: 8px 10px; border: 1px solid #9da49a; background: #fbfaf5; font-size: 16px; }
+.captcha-custom .mini-button { min-height: 32px; padding: 4px 8px; font-size: .62rem; }
 .captcha-help { margin: 2px 0 0; color: #798177; font-size: .62rem; }
 .auth-divider { display: flex; align-items: center; gap: 10px; margin: 17px 0 12px; color: #778077; font-size: .65rem; }
 .auth-divider::before, .auth-divider::after { content: ""; height: 1px; flex: 1; background: #c2c0b5; }

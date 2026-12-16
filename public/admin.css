@@ -92,6 +92,16 @@
   .admin-footer { gap: 6px; }
 }
 
+.egg-settings-note { margin-bottom: 12px; font-size: .7rem; line-height: 1.55; }
+.admin-egg-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.admin-egg-option { display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 11px; border: 1px solid #b6bbb1; background: #fbfaf5; cursor: pointer; }
+.admin-egg-option:has(input:checked) { border-color: #55705d; background: #e6eee3; box-shadow: 2px 2px 0 #314036; }
+.admin-egg-option input { width: 17px; height: 17px; flex: 0 0 auto; margin: 2px 0 0; accent-color: #25483a; }
+.admin-egg-option span { display: grid; gap: 4px; min-width: 0; }
+.admin-egg-option strong { overflow-wrap: anywhere; font-size: .73rem; }
+.admin-egg-option small { color: #748076; font-size: .61rem; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .admin-egg-list { grid-template-columns: 1fr; }.egg-settings-note { padding: 12px; } }
+
 @media (max-width: 360px) {
   .admin-header-right { gap: 5px; font-size: .58rem; }
   .admin-header-right .button { padding: 0 8px; }

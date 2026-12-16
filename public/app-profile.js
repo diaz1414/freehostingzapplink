@@ -5,7 +5,7 @@
   'use strict';
   const Z = window.Zapp;
   if (!Z) return;
-  const { $, $$, esc, api, toast, state, askCaptcha, formatDate } = Z;
+  const { $, $$, esc, api, toast, state, formatDate } = Z;
 
   const profileState = { data: null, sessions: [], busy: false };
 
@@ -390,16 +390,14 @@
     }
     if (kind === 'email-change') {
       event.preventDefault();
-      const token = await askCaptcha(); if (!token) return;
-      try { await api('/api/account/email', { method: 'POST', body: { email: form.elements.email.value, captchaToken: token } }); toast('Email diperbarui.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
+      try { const result = await api('/api/account/email', { method: 'POST', body: { email: form.elements.email.value } }); if (!result) return; toast('Email diperbarui.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
       catch (error) { toast(error.message, 'error'); }
       return;
     }
     if (kind === 'credentials') {
       event.preventDefault();
-      const token = await askCaptcha(); if (!token) return;
-      const data = Object.fromEntries(new FormData(form).entries()); data.captchaToken = token;
-      try { await api('/api/account/credentials', { method: 'POST', body: data }); toast('Kredensial akun tersimpan.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
+      const data = Object.fromEntries(new FormData(form).entries());
+      try { const result = await api('/api/account/credentials', { method: 'POST', body: data }); if (!result) return; toast('Kredensial akun tersimpan.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
       catch (error) { toast(error.message, 'error'); }
       return;
     }
@@ -423,8 +421,8 @@
         toast(`${result.revoked} sesi lain dikeluarkan.`, 'success'); await renderProfileSection('security');
       }
       if (action.dataset.settingsAction === 'panel-reset') {
-        const captchaToken = await askCaptcha(); if (!captchaToken) return;
-        const result = await api('/api/panel/reset-password', { method: 'POST', body: { captchaToken } });
+        const result = await api('/api/panel/reset-password', { method: 'POST', body: {} });
+        if (!result) return;
         Z.showResult?.('Kredensial panel baru', `<h2>Simpan password sekarang.</h2><p>Password ini tidak disimpan dan tidak dapat dilihat kembali.</p><div class="credential-box"><strong>Username: <code>${esc(result.username)}</code></strong><strong>Password: <code>${esc(result.password)}</code></strong></div>`);
       }
     } catch (error) { toast(error.message, 'error'); }

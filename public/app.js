@@ -54,12 +54,13 @@
     $('#toast-region').append(node);
     setTimeout(() => node.remove(), 4800);
   }
-  async function api(url, options = {}) {
+  async function api(url, options = {}, captchaRetried = false) {
     const method = (options.method || 'GET').toUpperCase();
     const headers = new Headers(options.headers || {});
     headers.set('Accept', 'application/json');
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && state.csrf) headers.set('X-CSRF-Token', state.csrf);
-    let body = options.body;
+    const requestBody = options.body;
+    let body = requestBody;
     if (body && !(body instanceof FormData) && typeof body !== 'string') {
       headers.set('Content-Type', 'application/json');
       body = JSON.stringify(body);
@@ -69,6 +70,20 @@
     const contentType = response.headers.get('content-type') || '';
     const result = contentType.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
+      if (!captchaRetried && typeof result === 'object' && result?.code === 'CAPTCHA_REQUIRED') {
+        const captchaToken = await askCaptcha();
+        if (!captchaToken) return null;
+        let retryBody;
+        if (requestBody instanceof FormData) {
+          retryBody = new FormData();
+          for (const [key, value] of requestBody.entries()) retryBody.append(key, value);
+          retryBody.set('captchaToken', captchaToken);
+        } else if (typeof requestBody === 'string') {
+          try { retryBody = { ...JSON.parse(requestBody), captchaToken }; }
+          catch { retryBody = requestBody; }
+        } else retryBody = { ...(requestBody || {}), captchaToken };
+        return api(url, { ...options, body: retryBody }, true);
+      }
       const apiError = new Error(typeof result === 'object' ? result.error : result || 'Permintaan tidak dapat diproses.');
       apiError.status = response.status;
       apiError.code = typeof result === 'object' ? result.code : undefined;
@@ -240,31 +255,18 @@
     }
     const wrap = document.createElement('div');
     wrap.className = 'captcha-custom';
-    const image = document.createElement('img');
-    image.src = data.image;
-    image.alt = 'Kode verifikasi';
     const text = document.createElement('p');
     text.className = 'captcha-question';
     text.textContent = data.question;
     const input = document.createElement('input');
-    input.type = 'text'; input.autocomplete = 'off'; input.inputMode = 'text'; input.maxLength = 8;
+    input.type = 'text'; input.autocomplete = 'off'; input.inputMode = 'numeric'; input.maxLength = 2; input.required = true;
     input.placeholder = 'Jawaban'; input.setAttribute('aria-label', 'Jawaban captcha');
     const reload = document.createElement('button');
     reload.type = 'button'; reload.className = 'mini-button'; reload.textContent = 'Captcha baru';
     reload.addEventListener('click', () => loadCaptcha(container, options).then((next) => { container._captcha = next; if (options.onLoaded) options.onLoaded(next); }).catch((error) => toast(error.message, 'error')));
-    wrap.append(image, text, input, reload);
+    wrap.append(text, input, reload);
     container.append(wrap);
     return { getToken: () => input.value.trim(), reload: () => reload.click() };
-  }
-
-  async function setupAuthCaptcha(mode = state.authMode) {
-    const container = $(`#${mode}-captcha`);
-    if (!container) return;
-    try {
-      const instance = await loadCaptcha(container);
-      container.dataset.captchaReady = '1';
-      container._captcha = instance;
-    } catch (error) { container.textContent = error.message; }
   }
 
   function openAuth(mode = 'login') {
@@ -284,12 +286,6 @@
     $('#register-form').hidden = !register;
     $$('[data-auth-tab]').forEach((button) => button.classList.toggle('active', button.dataset.authTab === mode));
     $('#telegram-widget').replaceChildren();
-    setupAuthCaptcha(mode);
-  }
-
-  function activeAuthCaptchaToken() {
-    const container = $(`#${state.authMode}-captcha`);
-    return container?._captcha?.getToken() || '';
   }
 
   function askCaptcha() {
@@ -300,10 +296,19 @@
       const submit = $('button[type="submit"]', form);
       submit.disabled = true;
       const onToken = (token) => { $('#action-captcha-token').value = token; submit.disabled = !token; };
+      const bindInput = () => {
+        const input = container.querySelector('input');
+        if (!input) return;
+        if (!input.dataset.captchaBound) {
+          input.dataset.captchaBound = '1';
+          input.addEventListener('input', () => onToken(input.value.trim()));
+        }
+        onToken(input.value.trim());
+      };
       try {
-        const challenge = await loadCaptcha(container, { onToken });
+        const challenge = await loadCaptcha(container, { onToken, onLoaded: bindInput });
         container._captcha = challenge;
-        if (state.config.captcha.mode !== 'turnstile') submit.disabled = false;
+        if (state.config.captcha.mode !== 'turnstile') bindInput();
       } catch (error) { toast(error.message, 'error'); resolve(null); return; }
       if (captchaDialog.open) captchaDialog.close();
       captchaDialog.showModal();
@@ -323,10 +328,7 @@
 
   async function submitAuth(form, mode) {
     const formData = new FormData(form);
-    const captchaToken = form.querySelector('.auth-captcha')?._captcha?.getToken() || '';
     const body = Object.fromEntries(formData.entries());
-    body.captchaToken = captchaToken;
-    if (!captchaToken) return toast('Isi captcha terlebih dahulu.', 'error');
     if (mode === 'register') {
       const confirm = form.querySelector('input[name="passwordConfirm"]');
       if (!confirm) return toast('Isi ulangi kata sandi terlebih dahulu.', 'error');
@@ -338,6 +340,7 @@
     const button = $('button[type="submit"]', form); button.disabled = true;
     try {
       const result = await api(`/api/auth/${mode}`, { method: 'POST', body });
+      if (!result) return;
       state.user = result.user; state.csrf = result.csrfToken || state.csrf;
       applyTheme(state.user); setAdminVisibility(state.user);
       authDialog.close();
@@ -350,7 +353,6 @@
       }
     } catch (error) {
       toast(error.message, 'error');
-      await setupAuthCaptcha(mode);
     } finally { button.disabled = false; }
   }
 
@@ -565,12 +567,16 @@
     state.dashboardRefreshInFlight = true;
     const loadVersion = state.dashboardLoadVersion;
     try {
-      const data = await api('/api/dashboard');
+      const [data, eggsResult] = await Promise.all([
+        api('/api/dashboard'),
+        api('/api/eggs').catch(() => null)
+      ]);
       if (!state.user || state.activeServer || loadVersion !== state.dashboardLoadVersion || document.visibilityState !== 'visible' || !/^\/dashboard\/?$/.test(location.pathname)) return;
       const cached = state.dashboard;
       state.dashboard = {
         ...data,
-        eggs: cached.eggs || [], runtimes: cached.runtimes || [], autoDetect: cached.autoDetect,
+        eggs: eggsResult?.eggs || cached.eggs || [], runtimes: eggsResult?.runtimes || cached.runtimes || [], autoDetect: eggsResult?.autoDetect ?? cached.autoDetect,
+        defaultEggId: eggsResult?.defaultEggId || cached.defaultEggId,
         catalog: cached.catalog || [], paymentCatalog: cached.paymentCatalog || [], staticLoaded: true
       };
       state.tickets = data.tickets || state.tickets;
@@ -606,6 +612,7 @@
       state.dashboard.eggs = eggsResult.eggs || [];
       state.dashboard.runtimes = eggsResult.runtimes || [];
       state.dashboard.autoDetect = Boolean(eggsResult.autoDetect);
+      state.dashboard.defaultEggId = eggsResult.defaultEggId || state.dashboard.eggs[0]?.id || null;
       state.dashboard.catalog = catalogResult.items || [];
       state.dashboard.paymentCatalog = paymentCatalog.items || [];
       state.tickets = data.tickets || [];
@@ -866,10 +873,7 @@
   }
 
   async function actionRequest(url, body = {}) {
-    const captchaToken = await askCaptcha();
-    if (!captchaToken) return null;
-    const result = await api(url, { method: 'POST', body: { ...body, captchaToken } });
-    return result;
+    return api(url, { method: 'POST', body });
   }
 
   async function handleClick(event) {
@@ -1005,10 +1009,8 @@
       try {
         const payload = new FormData(form);
         if (kind === 'ticket') {
-          const captchaToken = await askCaptcha();
-          if (!captchaToken) return;
-          payload.append('captchaToken', captchaToken);
           const result = await api('/api/tickets', { method: 'POST', body: payload });
+          if (!result) return;
           state.activeTicketId = Number(result.id);
           form.reset();
           toast('Tiket terkirim. Admin akan membalas lewat chat ini.', 'success');
@@ -1046,9 +1048,9 @@
         paymentDialogHtml(result, 'Tagihan dibuat');
       }
       if (form.id === 'proof-upload') {
-        const captchaToken = await askCaptcha(); if (!captchaToken) return;
-        const data = new FormData(form); data.append('captchaToken', captchaToken);
-        await api(`/api/payments/${encodeURIComponent(form.dataset.paymentId)}/proof`, { method: 'POST', body: data });
+        const data = new FormData(form);
+        const result = await api(`/api/payments/${encodeURIComponent(form.dataset.paymentId)}/proof`, { method: 'POST', body: data });
+        if (!result) return;
         resultDialog.close(); toast('Bukti terkirim untuk pemeriksaan admin.', 'success'); await loadDashboard();
       }
     } catch (error) { toast(error.message, 'error'); }
@@ -1056,8 +1058,8 @@
 
   async function onDiscord() {
     try {
-      const captchaToken = await askCaptcha(); if (!captchaToken) return;
-      const result = await api('/api/auth/discord/start', { method: 'POST', body: { captchaToken } });
+      const result = await api('/api/auth/discord/start', { method: 'POST', body: {} });
+      if (!result) return;
       location.href = result.url;
     } catch (error) { toast(error.message, 'error'); }
   }
@@ -1084,10 +1086,9 @@
   $('#discord-login').addEventListener('click', onDiscord);
   $('#telegram-login').addEventListener('click', () => {
     if (!state.config?.providers.telegram) return toast('Login Telegram belum disiapkan oleh admin.', 'error');
-    if (!activeAuthCaptchaToken()) return toast('Selesaikan captcha terlebih dahulu, lalu tekan Telegram lagi.', 'error');
-    api('/api/auth/telegram/prepare', { method: 'POST', body: { captchaToken: activeAuthCaptchaToken() } })
-      .then((result) => { state.telegramAuthUrl = result.authUrl; mountTelegramWidget(); })
-      .catch((error) => { toast(error.message, 'error'); setupAuthCaptcha(); });
+    api('/api/auth/telegram/prepare', { method: 'POST', body: {} })
+      .then((result) => { if (!result) return; state.telegramAuthUrl = result.authUrl; mountTelegramWidget(); })
+      .catch((error) => { toast(error.message, 'error'); });
   });
   $('[data-captcha-cancel]').addEventListener('click', () => captchaDialog.close());
   authDialog.addEventListener('click', (event) => { if (event.target === authDialog) authDialog.close(); });
