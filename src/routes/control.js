@@ -9,7 +9,7 @@ const config = require('../config');
 const security = require('../security');
 const ptero = require('../services/ptero');
 const control = require('../services/control');
-const { asyncRoute, ownedServer, cleanText } = require('./helpers');
+const { asyncRoute, ownedPanelServer, cleanText } = require('./helpers');
 
 const router = express.Router();
 
@@ -45,7 +45,8 @@ function ensureControlReady(res) {
 
 /** Pastikan identifier server tersedia dan sinkron. */
 async function resolveServer(req) {
-  const server = ownedServer(req.user.id, req.params.id);
+  const server = await ownedPanelServer(req.user.id, req.params.id);
+  if (!server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   if (!server.identifier) {
     const identifier = await ptero.ensureIdentifier(server);
     if (!identifier) throw Object.assign(new Error('Identifier server belum tersedia di panel.'), { status: 409 });
@@ -277,7 +278,7 @@ router.post('/:id/files/decompress', security.requireAuth, controlRoute(async (r
 }));
 
 router.get('/:id/jobs/:jobId', security.requireAuth, asyncRoute(async (req, res) => {
-  ownedServer(req.user.id, req.params.id);
+  await ownedPanelServer(req.user.id, req.params.id);
   const job = control.getJob(req.params.jobId, req.user.id);
   if (!job || job.serverId !== Number(req.params.id)) return res.status(404).json({ error: 'Job tidak ditemukan.' });
   res.json({ job });

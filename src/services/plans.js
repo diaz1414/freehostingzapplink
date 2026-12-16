@@ -2,6 +2,7 @@ const db = require('../db');
 const config = require('../config');
 const rewards = require('./rewards');
 const ptero = require('./ptero');
+const { ensurePanelIdentity } = require('./panelIdentity');
 
 /**
  * Sistem paket & langganan berbayar.
@@ -162,11 +163,19 @@ function warnExpiringPlans() {
 /** Sinkronkan limit seluruh server milik user ke alokasi paket berbayar (naik saat upgrade/aktif, turun saat expired). */
 async function applyPlanToServers(userId, allocation) {
   if (!ptero.configured()) return { updated: 0, skipped: 'panel_not_configured' };
+  const identity = await ensurePanelIdentity(userId);
+  if (!identity) return { updated: 0, skipped: 'panel_identity_missing' };
   const servers = db.prepare("SELECT * FROM servers WHERE user_id=? AND status NOT IN ('missing','missing_grace_period')").all(userId);
   const results = [];
   for (const server of servers) {
     try {
-      const applied = await ptero.syncServerLimitsToPlan(server, allocation);
+      const panelServer = await ptero.getServer(server.ptero_server_id);
+      await ptero.assertServerAccess(panelServer, identity, {
+        ownerId: config.ptero.serverOwnerId,
+        identifier: server.identifier,
+        repairSubuser: true
+      });
+      const applied = await ptero.syncServerLimitsToPlan(server, allocation, panelServer);
       if (!applied) continue;
       db.prepare('UPDATE servers SET memory_mb=?, disk_mb=?, cpu_percent=? WHERE id=?').run(applied.memory, applied.disk, applied.cpu, server.id);
       results.push({ serverId: server.id, ...applied });

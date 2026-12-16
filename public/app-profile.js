@@ -32,8 +32,18 @@
 
   async function refreshProfile() {
     const data = await api('/api/account/me');
-    profileState.data = data;
-    return data;
+    profileState.data = normalizeProfileData(data, profileState.data);
+    return profileState.data;
+  }
+
+  function normalizeProfileData(data, previous = null) {
+    const user = { ...(previous?.user || {}), ...(data?.user || {}) };
+    return {
+      ...(previous || {}), ...(data || {}), user,
+      preferences: data?.preferences || data?.user?.preferences || previous?.preferences || user.preferences || {},
+      quota: data?.quota || previous?.quota || state.dashboard?.quota || { used: 0, total: 0 },
+      antifarm: data?.antifarm || previous?.antifarm || null
+    };
   }
 
   async function loadSessions() {
@@ -74,8 +84,13 @@
   async function renderProfileSection(section) {
     const main = $('#settings-main'); if (!main) return;
     try {
-      const data = profileState.data || await refreshProfile();
-      const { user, preferences } = data;
+      let data = profileState.data || await refreshProfile();
+      if (section === 'antifarm' && !data.antifarm) {
+        data = { ...data, antifarm: await api('/api/antifarm/status') };
+        profileState.data = data;
+      }
+      const { user } = data;
+      const preferences = data.preferences || user.preferences || {};
       const profile = user.profile || {};
       const avatar = user.avatar || {};
       if (section === 'profile') return sectionProfile(main, user, profile, avatar);
@@ -248,7 +263,7 @@
         ${user.ptero_user_id ? `<div class="info-grid"><div><span>Username panel</span><strong><code>${esc(user.ptero_username || '—')}</code></strong></div><div><span>ID pengguna panel</span><strong><code>${esc(user.ptero_user_id)}</code></strong></div></div>
           <button class="button button-dark button-small" data-settings-action="panel-reset"><i class="fa-solid fa-key"></i> Buat password panel baru</button>
           <p class="small-muted">Password ditampilkan sekali saja. Simpan baik-baik.</p>`
-        : `<p>Akun panel dibuat otomatis ketika kamu deploy server pertama.</p>
+        : `<p>Akun panel disinkronkan otomatis saat dashboard dibuka. Email akun diperlukan agar proses ini bisa berjalan.</p>
           ${!user.email || !user.has_password ? `<form class="dashboard-form" data-form="credentials"><label>Email panel<input type="email" name="email" value="${esc(user.email || '')}" required></label><label>Kata sandi akun<input type="password" name="password" minlength="10" maxlength="128" required></label><button class="button button-dark button-small" type="submit">Simpan kredensial</button></form>` : ''}`}
         <hr class="settings-sep">
         <h3>Email akun</h3>
@@ -306,7 +321,7 @@
       const payload = Object.fromEntries(new FormData(form).entries());
       try {
         const result = await api('/api/account/profile', { method: 'PATCH', body: payload });
-        profileState.data = result; applyProfileTheme(result.user.profile);
+        profileState.data = normalizeProfileData(result, profileState.data); applyProfileTheme(result.user.profile);
         toast('Profil disimpan.', 'success'); Z.onProfileUpdated?.(result);
       } catch (error) { toast(error.message, 'error'); }
       return;
@@ -317,7 +332,7 @@
       const payload = { theme: data.get('theme'), accent: data.get('accent'), density: data.get('density'), reduce_motion: data.get('reduce_motion') === 'on' };
       try {
         const result = await api('/api/account/profile', { method: 'PATCH', body: payload });
-        profileState.data = result; applyProfileTheme(result.user.profile);
+        profileState.data = normalizeProfileData(result, profileState.data); applyProfileTheme(result.user.profile);
         toast('Tampilan diterapkan.', 'success'); Z.onProfileUpdated?.(result);
       } catch (error) { toast(error.message, 'error'); }
       return;
@@ -331,7 +346,8 @@
       }
       try {
         const result = await api('/api/account/preferences', { method: 'PATCH', body: payload });
-        profileState.data.preferences = result.preferences;
+        profileState.data.preferences = result.preferences || profileState.data.user.preferences || {};
+        profileState.data.user.preferences = profileState.data.preferences;
         toast('Preferensi disimpan.', 'success');
       } catch (error) { toast(error.message, 'error'); }
       return;
@@ -340,7 +356,7 @@
       event.preventDefault();
       try {
         const result = await api('/api/account/avatar/character', { method: 'POST', body: { seed: form.elements.seed.value } });
-        profileState.data = result; toast('Karakter avatar diperbarui.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
+        profileState.data = normalizeProfileData(result, profileState.data); toast('Karakter avatar diperbarui.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
       } catch (error) { toast(error.message, 'error'); }
       return;
     }
@@ -348,7 +364,7 @@
       event.preventDefault();
       try {
         const result = await api('/api/account/avatar/custom', { method: 'POST', body: { url: form.elements.url.value } });
-        profileState.data = result; toast('URL avatar disimpan.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
+        profileState.data = normalizeProfileData(result, profileState.data); toast('URL avatar disimpan.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
       } catch (error) { toast(error.message, 'error'); }
       return;
     }
@@ -357,7 +373,7 @@
       const btn = form.querySelector('button[type="submit"]'); btn.disabled = true;
       try {
         const result = await api('/api/account/avatar/discord', { method: 'POST', body: { discordId: form.elements.discordId.value } });
-        profileState.data = result; toast('Foto profil Discord tersinkron.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
+        profileState.data = normalizeProfileData(result, profileState.data); toast('Foto profil Discord tersinkron.', 'success'); Z.onProfileUpdated?.(result); await renderProfileSection('avatar');
       } catch (error) { toast(error.message, 'error'); }
       finally { btn.disabled = false; }
       return;

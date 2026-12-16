@@ -515,19 +515,38 @@ app.post('/api/account/credentials', security.requireAuth, security.captchaRequi
 }));
 
 app.get('/api/dashboard', security.requireAuth, asyncRoute(async (req, res) => {
+  const panelAccess = new Map();
   if (ptero.configured()) {
+    let identity = null;
+    try { identity = await helpers.ensurePanelIdentity(req.user.id); }
+    catch (error) { console.error('Sinkronisasi akun Pterodactyl gagal:', error.message); }
     const owned = db.prepare('SELECT * FROM servers WHERE user_id=? AND status != ?').all(req.user.id, 'missing_grace_period');
     for (const server of owned) {
+      if (!identity) { panelAccess.set(server.id, 'unverified'); continue; }
       try {
         const panelServer = await ptero.getServer(server.ptero_server_id);
+        await ptero.assertServerAccess(panelServer, identity, {
+          ownerId: config.ptero.serverOwnerId,
+          identifier: server.identifier,
+          repairSubuser: true
+        });
         db.prepare('UPDATE servers SET status=?,identifier=COALESCE(?,identifier) WHERE id=?')
           .run(panelServer.status || panelServer.current_state || 'unknown', panelServer.identifier || null, server.id);
+        panelAccess.set(server.id, true);
       } catch (error) {
-        if (error.status === 404) db.prepare('UPDATE servers SET status=? WHERE id=?').run('missing', server.id);
+        if (error.status === 404) {
+          db.prepare('UPDATE servers SET status=? WHERE id=?').run('missing', server.id);
+          panelAccess.set(server.id, false);
+        } else if (error.code === 'PTERO_SERVER_ACCESS_DENIED') panelAccess.set(server.id, false);
+        else {
+          panelAccess.set(server.id, 'unverified');
+          console.error(`Verifikasi akses Pterodactyl server ${server.ptero_server_id} gagal:`, error.message);
+        }
       }
     }
   }
   const data = rewards.dashboardData(req.user.id);
+  if (panelAccess.size) data.servers = data.servers.map((server) => ({ ...server, panel_access: panelAccess.get(server.id) }));
   const me = helpers.mePayload(req.user.id);
   const identity = antifarm.resolveIdentity(req);
   const userRow = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
@@ -580,12 +599,7 @@ app.get('/api/eggs', security.requireAuth, asyncRoute(async (req, res) => {
 }));
 
 function pteroIdentity(user) {
-  if (user.ptero_user_id) return Promise.resolve({ id: user.ptero_user_id, credentials: null, username: user.ptero_username });
-  return ptero.createPanelUser({ email: user.email, username: user.username }).then(({ user: panelUser, credentials }) => {
-    const generatedName = credentials?.username || panelUser.username;
-    db.prepare('UPDATE users SET ptero_user_id=?,ptero_username=? WHERE id=?').run(panelUser.id, generatedName, user.id);
-    return { id: panelUser.id, credentials, username: generatedName };
-  });
+  return helpers.ensurePanelIdentity(user.id);
 }
 
 app.post('/api/servers', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
@@ -629,6 +643,18 @@ app.post('/api/servers', security.requireAuth, security.actionLimiter, security.
         throw new ptero.PteroError(`Server gagal diberikan ke akun panel user: ${error.message}`, error.status || 502);
       }
     }
+    try {
+      const verifiedServer = await ptero.getServer(a.id);
+      await ptero.assertServerAccess(verifiedServer, identity, {
+        ownerId,
+        identifier: a.identifier,
+        repairSubuser: false
+      });
+    } catch (error) {
+      try { await ptero.deleteServer(a.id); }
+      catch (cleanupError) { console.error('Gagal membersihkan server yang aksesnya tidak terverifikasi:', cleanupError.message); }
+      throw error;
+    }
     db.prepare(`INSERT INTO servers(user_id,ptero_server_id,identifier,name,egg_id,memory_mb,disk_mb,cpu_percent,status)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(req.user.id, a.id, a.identifier || null, a.name || name, eggId,
       a.limits?.memory ?? config.ptero.memory, a.limits?.disk ?? config.ptero.disk, a.limits?.cpu ?? config.ptero.cpu,
@@ -641,14 +667,9 @@ app.post('/api/servers', security.requireAuth, security.actionLimiter, security.
   }
 }));
 
-function ownedServer(userId, localServerId) {
-  const server = db.prepare('SELECT * FROM servers WHERE id=? AND user_id=?').get(Number(localServerId), userId);
-  if (!server) throw Object.assign(new Error('Server tidak ditemukan pada akun ini.'), { status: 404 });
-  return server;
-}
-
 app.post('/api/servers/:id/delete', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
-  const server = ownedServer(req.user.id, req.params.id);
+  const local = helpers.ownedServer(req.user.id, req.params.id);
+  const server = ['missing_grace_period', 'missing'].includes(local.status) ? local : await helpers.ownedPanelServer(req.user.id, req.params.id);
   if (server.status === 'missing_grace_period' || server.status === 'missing') {
     db.prepare('DELETE FROM servers WHERE id=?').run(server.id);
   } else {
@@ -659,14 +680,16 @@ app.post('/api/servers/:id/delete', security.requireAuth, security.actionLimiter
 }));
 
 app.post('/api/servers/:id/reinstall', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
-  const server = ownedServer(req.user.id, req.params.id);
+  const server = await helpers.ownedPanelServer(req.user.id, req.params.id);
+  if (!server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   await ptero.reinstallServer(server.ptero_server_id);
   db.prepare("UPDATE servers SET status='reinstalling' WHERE id=?").run(server.id);
   res.json({ ok: true });
 }));
 
 app.post('/api/servers/:id/egg', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
-  const server = ownedServer(req.user.id, req.params.id);
+  const server = await helpers.ownedPanelServer(req.user.id, req.params.id);
+  if (!server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   const eggId = Number(req.body?.eggId);
   const availableEggs = await ptero.listAllowedEggs();
   if (!availableEggs.some((egg) => Number(egg.id) === eggId)) return res.status(400).json({ error: 'Runtime/egg ini tidak tersedia di panel.' });
@@ -684,8 +707,9 @@ app.post('/api/servers/:id/egg', security.requireAuth, security.actionLimiter, s
 }));
 
 app.post('/api/panel/reset-password', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
-  if (!req.user.ptero_user_id) return res.status(404).json({ error: 'Akun panel belum dibuat. Deploy server terlebih dahulu.' });
-  const credentials = await ptero.resetPanelPassword(req.user.ptero_user_id, req.user.username);
+  const identity = await helpers.ensurePanelIdentity(req.user.id);
+  if (!identity) return res.status(404).json({ error: 'Tambahkan email akun terlebih dahulu agar akun Pterodactyl dapat dibuat.' });
+  const credentials = await ptero.resetPanelPassword(identity.id, req.user.username);
   db.prepare('UPDATE users SET ptero_username=? WHERE id=?').run(credentials.username, req.user.id);
   res.json({ ...credentials, panelUrl: config.ptero.panelUrl });
 }));
@@ -716,7 +740,8 @@ app.get('/api/payments/catalog', (req, res) => {
 app.post('/api/redemptions', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
   const item = catalog[String(req.body?.itemKey || '')];
   if (!item) return res.status(400).json({ error: 'Pilihan penukaran tidak tersedia.' });
-  const server = item.type === 'slot' ? null : ownedServer(req.user.id, req.body?.serverId);
+  const server = item.type === 'slot' ? null : await helpers.ownedPanelServer(req.user.id, req.body?.serverId);
+  if (server && !server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   const id = crypto.randomUUID();
   const reserve = db.transaction(() => {
     const wallet = db.prepare('SELECT coins,extra_slots,subscription_expires_at,plan_key,plan_status,plan_expires_at FROM users WHERE id=?').get(req.user.id);
@@ -734,7 +759,7 @@ app.post('/api/redemptions', security.requireAuth, security.actionLimiter, secur
     return res.json({ ok: true, balance: db.prepare('SELECT coins FROM users WHERE id=?').get(req.user.id).coins });
   }
   try {
-    const current = await ptero.getServer(server.ptero_server_id);
+    const current = server.panelServer;
     const limits = current.limits || {};
     if (item.type === 'memory' && Number(limits.memory ?? server.memory_mb) === 0) throw Object.assign(new Error('Server memakai RAM tanpa batas; perubahan batas harus disetel admin terlebih dahulu.'), { status: 409 });
     if (item.type === 'disk' && Number(limits.disk ?? server.disk_mb) === 0) throw Object.assign(new Error('Server memakai disk tanpa batas; perubahan batas harus disetel admin terlebih dahulu.'), { status: 409 });
@@ -837,9 +862,10 @@ app.post('/api/payments', security.requireAuth, security.actionLimiter, security
   if (isPlan && !plan) return res.status(400).json({ error: 'Paket tidak ditemukan.' });
   if (!isPlan && kind !== 'subscription' && !upgrade) return res.status(400).json({ error: 'Produk pembayaran tidak tersedia.' });
   // Pembelian/upgrade paket berbayar: tidak pernah dibatasi anti-farm, dan tidak membutuhkan server.
-  const server = !isPlan && upgrade && upgrade.type !== 'slot' ? ownedServer(req.user.id, req.body?.serverId) : null;
+  const server = !isPlan && upgrade && upgrade.type !== 'slot' ? await helpers.ownedPanelServer(req.user.id, req.body?.serverId) : null;
+  if (server && !server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
   if (server && upgrade) {
-    const panelServer = await ptero.getServer(server.ptero_server_id);
+    const panelServer = server.panelServer;
     const limits = panelServer.limits || {};
     if (upgrade.type === 'memory' && Number(limits.memory ?? server.memory_mb) === 0) return res.status(409).json({ error: 'Upgrade RAM tidak tersedia untuk server dengan batas tanpa limit.' });
     if (upgrade.type === 'disk' && Number(limits.disk ?? server.disk_mb) === 0) return res.status(409).json({ error: 'Upgrade disk tidak tersedia untuk server dengan batas tanpa limit.' });
@@ -1075,10 +1101,11 @@ async function settlePayment(paymentId, source) {
     if (payment.kind !== 'subscription' && !isPlanPayment && !product) throw Object.assign(new Error('Produk pembayaran tidak dikenal.'), { status: 400 });
     if (isPlanPayment && !plans.getPlan(planKey)) throw Object.assign(new Error('Paket untuk tagihan ini sudah tidak tersedia.'), { status: 400 });
     if (product && product.type !== 'slot') {
-      server = db.prepare('SELECT * FROM servers WHERE id=? AND user_id=?').get(payload.serverId, payment.user_id);
+      server = await helpers.ownedPanelServer(payment.user_id, payload.serverId);
       if (product && !server) throw Object.assign(new Error('Server untuk upgrade tidak ditemukan.'), { status: 404 });
       if (product && server) {
-        const current = await ptero.getServer(server.ptero_server_id);
+        if (!server.panelServer) throw new ptero.PteroError('Server tidak tersedia di panel Pterodactyl.', 404);
+        const current = server.panelServer;
         const currentLimits = current.limits || {};
         if (product.type === 'memory' && Number(currentLimits.memory ?? server.memory_mb) === 0) throw Object.assign(new Error('Server memakai RAM tanpa batas; perubahan batas perlu disetel admin.'), { status: 409 });
         if (product.type === 'disk' && Number(currentLimits.disk ?? server.disk_mb) === 0) throw Object.assign(new Error('Server memakai disk tanpa batas; perubahan batas perlu disetel admin.'), { status: 409 });

@@ -5,6 +5,7 @@ const cookieSignature = require('cookie-signature');
 const db = require('../db');
 const config = require('../config');
 const ptero = require('./ptero');
+const { ensurePanelIdentity } = require('./panelIdentity');
 
 /**
  * Ruang Kontrol Server realtime.
@@ -276,7 +277,15 @@ function attachConnection(ws, user) {
         if (!server) return send({ type: 'error', code: 'NOT_OWNED', message: 'Server tidak ditemukan pada akun ini.' });
         if (!ptero.controlConfigured()) return send({ type: 'error', code: 'NOT_CONFIGURED', message: 'Ruang Kontrol belum dikonfigurasi admin (PTERO_CLIENT_KEY).' });
         try {
-          const identifier = await ptero.ensureIdentifier(server);
+          const identity = await ensurePanelIdentity(user.id);
+          if (!identity) return send({ type: 'error', code: 'PANEL_IDENTITY_REQUIRED', message: 'Tambahkan email akun sebelum membuka kontrol Pterodactyl.' });
+          const panelServer = await ptero.getServer(server.ptero_server_id);
+          await ptero.assertServerAccess(panelServer, identity, {
+            ownerId: config.ptero.serverOwnerId,
+            identifier: server.identifier,
+            repairSubuser: true
+          });
+          const identifier = server.identifier || panelServer.identifier || await ptero.ensureIdentifier(server);
           if (!identifier) return send({ type: 'error', code: 'NO_IDENTIFIER', message: 'Identifier server belum tersedia.' });
           db.prepare('UPDATE servers SET identifier=? WHERE id=?').run(identifier, server.id);
           const next = {

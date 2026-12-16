@@ -38,7 +38,7 @@ Isi nilai berikut di `.env`:
 - `PTERO_URL`: URL panel tanpa akhiran `/api`.
 - `PTERO_PANEL_URL`: URL yang dibuka pengguna untuk masuk ke panel.
 - `PTERO_APP_KEY`: Application API key `ptla_...`; simpan hanya di backend.
-- `PTERO_SERVER_OWNER_ID`: opsional. Isi ID akun panel automation/admin (mis. `1`) jika fork panel menerapkan Owner Lock. Server baru dibuat atas nama akun ini dan akun panel user ditambahkan sebagai subuser dengan izin kontrol server. Aksi user tetap dibatasi ke server miliknya oleh database Zapplink.
+- `PTERO_SERVER_OWNER_ID`: opsional. Isi ID akun panel automation/admin (mis. `1`) jika fork panel menerapkan Owner Lock. Server baru dibuat atas nama akun ini dan akun panel user ditambahkan sebagai subuser dengan izin kontrol server. Zapplink mencocokkan user/server di database dan memverifikasi owner atau subuser aktual lewat Pterodactyl API pada dashboard dan setiap aksi server.
 - `PTERO_NODE_ID`: node tempat aplikasi memilih allocation kosong untuk deploy. Boleh dikosongkan agar aplikasi mencari otomatis node yang memiliki allocation kosong; mode ini memerlukan izin Application API untuk membaca Nodes dan Allocations.
 - `PTERO_EGG_ID` dan `PTERO_ALLOWED_EGGS`: egg default dan daftar ID egg yang boleh dipilih, dipisahkan koma.
 - **Auto-detect runtime**: bila `PTERO_ALLOWED_EGGS` dikosongkan, aplikasi memindai **semua egg di panel** dan mengelompokkannya per runtime (Node.js, Python, Bun, Go, Java, PHP, dll). User memilih runtime saat create server dan dapat mengganti runtime kapan saja setelah server dibuat (konfigurasi startup diganti lalu reinstall). Isi `PTERO_ALLOWED_EGGS` hanya bila ingin membatasi pilihan.
@@ -84,7 +84,7 @@ Kontrak ini tidak membuat invoice dinamis pada provider tertentu. Untuk provider
 
 ## Ruang Kontrol Server (di dalam website, realtime)
 
-Semua kontrol server berada di dashboard tanpa mengalihkan user ke panel luar. Isi satu `PTERO_CLIENT_KEY` (Client API key `ptlc_...`) di environment backend. Key ini tidak dikirim ke browser atau disisipkan ke server Pterodactyl. Setiap pengguna memiliki identitas user panel sendiri. Jika panel menerapkan Owner Lock, isi `PTERO_SERVER_OWNER_ID` dengan ID akun automation; server dibuat atas nama akun tersebut dan user panel ditambahkan sebagai subuser. Zapplink tetap memvalidasi pasangan `user_id <-> server_id` di SQLite sebelum setiap aksi.
+Semua kontrol server berada di dashboard tanpa mengalihkan user ke panel luar. Isi satu `PTERO_CLIENT_KEY` (Client API key `ptlc_...`) di environment backend. Key ini tidak dikirim ke browser atau disisipkan ke server Pterodactyl. Setiap pengguna memiliki identitas user panel sendiri yang dicocokkan berdasarkan email dan otomatis dibuat jika belum ada di panel aktif. Jika panel menerapkan Owner Lock, isi `PTERO_SERVER_OWNER_ID` dengan ID akun automation; server dibuat atas nama akun tersebut dan user panel ditambahkan sebagai subuser. Zapplink memeriksa pasangan `user_id <-> server_id` di SQLite serta memastikan owner/subuser server cocok lewat Pterodactyl API sebelum dashboard menampilkan kontrol dan setiap aksi server.
 
 - **Console Realtime** — log live via WebSocket (`/ws/control`), kirim command, tombol power Start/Restart/Stop/Kill.
 - **Metrik** — Address, Uptime, CPU Load, Memory, Disk, dan Network (dari stats Wings, fallback REST polling).

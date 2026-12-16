@@ -71,10 +71,18 @@ async function createPanelUser({ email, username }) {
   const nameParts = String(username || 'Zapplink User').split(/[._-]+/).filter(Boolean);
   const firstName = (nameParts.shift() || 'Zapplink').slice(0, 191);
   const lastName = (nameParts.join(' ') || 'User').slice(0, 191);
-  const response = await request('POST', '/users', {
-    email, username: generatedUsername, first_name: firstName, last_name: lastName,
-    password, language: 'en', root_admin: false
-  });
+  let response;
+  try {
+    response = await request('POST', '/users', {
+      email, username: generatedUsername, first_name: firstName, last_name: lastName,
+      password, language: 'en', root_admin: false
+    });
+  } catch (error) {
+    // A dashboard request and a deploy can provision the same account at the same time.
+    const createdByAnotherRequest = await getUserByEmail(email).catch(() => null);
+    if (createdByAnotherRequest) return { user: createdByAnotherRequest, credentials: null };
+    throw error;
+  }
   return { user: attrs(response), credentials: { username: generatedUsername, password } };
 }
 
@@ -198,9 +206,9 @@ async function updateBuild(serverId, limits) {
  * Dipakai saat aktivasi/upgrade paket maupun saat paket expired (penurunan ke batas Free).
  * Mengembalikan limit yang diterapkan atau null bila server tidak ditemukan.
  */
-async function syncServerLimitsToPlan(server, allocation) {
-  let current;
-  try { current = await getServer(server.ptero_server_id); }
+async function syncServerLimitsToPlan(server, allocation, verifiedServer = null) {
+  let current = verifiedServer;
+  try { if (!current) current = await getServer(server.ptero_server_id); }
   catch (error) { if (error.status === 404) return null; throw error; }
   const limits = current.limits || {};
   const next = {
@@ -307,7 +315,7 @@ async function updateStartup(serverId, eggId) {
  * CLIENT API — Ruang Kontrol Server (berjalan di backend, key tak pernah ke frontend)
  * Menggunakan root-admin Client API key (ptlc_...) agar bisa mengelola semua
  * server milik user aplikasi ini. Kepemilikan user_id <-> server_id tetap
- * divalidasi di SQLite pada setiap request.
+ * divalidasi di SQLite dan dikonfirmasi melalui Pterodactyl API pada setiap request.
  * ────────────────────────────────────────────────────────────────────────── */
 
 function controlConfigured() {
@@ -584,6 +592,47 @@ async function listSubusers(identifier) {
   return (data?.data || []).map((item) => attrs(item));
 }
 
+/** Verify owner/subuser access against the configured panel, repairing missing subuser access only for linked app servers. */
+async function assertServerAccess(serverResult, identity, { ownerId = 0, identifier = null, repairSubuser = false } = {}) {
+  const server = attrs(serverResult);
+  const rawOwner = server.user ?? server.owner_id ?? server.user_id;
+  const serverOwnerId = Number(typeof rawOwner === 'object' ? rawOwner?.id : rawOwner);
+  const panelUserId = Number(identity?.id);
+
+  if (Number.isSafeInteger(panelUserId) && panelUserId > 0 && serverOwnerId === panelUserId) return server;
+
+  if (Number(ownerId) > 0 && serverOwnerId === Number(ownerId)) {
+    const email = String(identity?.email || '').trim().toLowerCase();
+    const serverIdentifier = server.identifier || identifier;
+    if (!email || !serverIdentifier) {
+      throw new PteroError('Email akun panel atau identifier server belum tersedia untuk memeriksa akses subuser.', 409);
+    }
+    if (!controlConfigured()) {
+      throw new PteroError('PTERO_CLIENT_KEY diperlukan untuk memeriksa akses user pada server Owner Lock.', 503);
+    }
+
+    let subusers = await listSubusers(serverIdentifier);
+    const hasAccess = () => subusers.some((subuser) => String(subuser.email || '').trim().toLowerCase() === email);
+    if (hasAccess()) return server;
+
+    if (repairSubuser) {
+      try {
+        await createSubuser(serverIdentifier, email, SUBUSER_PERMISSIONS.map(([permission]) => permission));
+        return server;
+      } catch (error) {
+        // A duplicate subuser can race with another request. Recheck before reporting a failure.
+        subusers = await listSubusers(serverIdentifier);
+        if (hasAccess()) return server;
+        throw error;
+      }
+    }
+  }
+
+  const error = new PteroError('Server ini tidak dimiliki atau tidak dibagikan ke akun Pterodactyl kamu.', 403);
+  error.code = 'PTERO_SERVER_ACCESS_DENIED';
+  throw error;
+}
+
 async function createSubuser(identifier, email, permissions) {
   const data = await clientRequest({ identifier }, 'POST', '/users', { email, permissions });
   return attrs(data);
@@ -675,7 +724,7 @@ async function getActivity(identifier, perPage = 50) {
 
 module.exports = {
   PteroError, ClientApiError, configured, controlConfigured, request, attrs, createPanelUser, resetPanelPassword,
-  createServer, getServer, listServers, updateBuild, syncServerLimitsToPlan, deleteServer, reinstallServer, listAllowedEggs, detectRuntime, updateStartup,
+  createServer, getServer, listServers, assertServerAccess, updateBuild, syncServerLimitsToPlan, deleteServer, reinstallServer, listAllowedEggs, detectRuntime, updateStartup,
   ensureIdentifier, getWebsocketCredentials, sendPower, sendCommand, getResources, getServerDetails,
   listFiles, readFile, writeFile, createFolder, renameFile, deleteFiles, copyFile, compressFiles, decompressFile,
   chmodFiles, pullFile, getDownloadUrl, uploadFile,
