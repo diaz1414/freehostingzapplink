@@ -260,7 +260,7 @@
     main.innerHTML = `
       <div class="settings-section-form">
         <h3>Akun panel Pterodactyl</h3>
-        ${user.ptero_user_id ? `<div class="info-grid"><div><span>Username panel</span><strong><code>${esc(user.ptero_username || '—')}</code></strong></div><div><span>ID pengguna panel</span><strong><code>${esc(user.ptero_user_id)}</code></strong></div></div>
+        ${user.ptero_user_id && user.email ? `<div class="info-grid"><div><span>Username panel</span><strong><code>${esc(user.ptero_username || '—')}</code></strong></div><div><span>ID pengguna panel</span><strong><code>${esc(user.ptero_user_id)}</code></strong></div></div>
           <button class="button button-dark button-small" data-settings-action="panel-reset"><i class="fa-solid fa-key"></i> Buat password panel baru</button>
           <p class="small-muted">Password ditampilkan sekali saja. Simpan baik-baik.</p>`
         : `<p>Akun panel disinkronkan otomatis saat dashboard dibuka. Email akun diperlukan agar proses ini bisa berjalan.</p>
@@ -268,7 +268,7 @@
         <hr class="settings-sep">
         <h3>Email akun</h3>
         <p class="small-muted">Email saat ini: <strong>${esc(user.email || 'belum ada')}</strong></p>
-        ${user.ptero_user_id ? '<p class="small-muted">Email tidak bisa diubah setelah akun panel dibuat.</p>' : `<form class="dashboard-form" data-form="email-change"><div class="inline-form"><input type="email" name="email" value="${esc(user.email || '')}" placeholder="email@kamu.id" required><button class="button button-dark button-small" type="submit">Ganti email</button></div></form>`}
+        ${user.ptero_user_id && user.email ? '<p class="small-muted">Email tidak bisa diubah setelah akun panel dibuat.</p>' : `<form class="dashboard-form" data-form="email-change"><div class="inline-form"><input type="email" name="email" value="${esc(user.email || '')}" placeholder="email@kamu.id" required><button class="button button-dark button-small" type="submit">Ganti email</button></div></form>`}
       </div>`;
   }
 
@@ -391,7 +391,7 @@
     if (kind === 'email-change') {
       event.preventDefault();
       const token = await askCaptcha(); if (!token) return;
-      try { await api('/api/account/email', { method: 'POST', body: { email: form.elements.email.value, captchaToken: token } }); toast('Email diperbarui.', 'success'); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
+      try { await api('/api/account/email', { method: 'POST', body: { email: form.elements.email.value, captchaToken: token } }); toast('Email diperbarui.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
       catch (error) { toast(error.message, 'error'); }
       return;
     }
@@ -399,7 +399,7 @@
       event.preventDefault();
       const token = await askCaptcha(); if (!token) return;
       const data = Object.fromEntries(new FormData(form).entries()); data.captchaToken = token;
-      try { await api('/api/account/credentials', { method: 'POST', body: data }); toast('Kredensial akun tersimpan.', 'success'); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
+      try { await api('/api/account/credentials', { method: 'POST', body: data }); toast('Kredensial akun tersimpan.', 'success'); await Z.loadDashboard(); profileState.data = await refreshProfile(); await renderProfileSection('panel'); }
       catch (error) { toast(error.message, 'error'); }
       return;
     }

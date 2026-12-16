@@ -11,10 +11,7 @@ async function ensurePanelIdentity(userId) {
   if (!user) throw Object.assign(new Error('Akun aplikasi tidak ditemukan.'), { status: 404 });
 
   const email = String(user.email || '').trim().toLowerCase();
-  if (!email) {
-    if (user.ptero_user_id) return { id: Number(user.ptero_user_id), username: user.ptero_username, email: null, credentials: null };
-    return null;
-  }
+  if (!email) return null;
 
   const cacheKey = `${config.ptero.url.toLowerCase()}|${email}`;
   const cached = identityCache.get(cacheKey);

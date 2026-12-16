@@ -180,7 +180,7 @@ router.post('/account/password', security.requireAuth, security.actionLimiter, a
 router.post('/account/email', security.requireAuth, security.actionLimiter, security.captchaRequired, (req, res) => {
   const email = cleanText(req.body?.email, 190).toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Alamat email belum valid.' });
-  if (req.user.ptero_user_id) return res.status(409).json({ error: 'Email akun panel sudah dibuat dan tidak dapat diubah dari sini.' });
+  if (req.user.ptero_user_id && req.user.email) return res.status(409).json({ error: 'Email akun panel sudah dibuat dan tidak dapat diubah dari sini.' });
   const other = db.prepare('SELECT id FROM users WHERE email=? COLLATE NOCASE AND id!=?').get(email, req.user.id);
   if (other) return res.status(409).json({ error: 'Email sudah digunakan oleh akun lain.' });
   db.prepare('UPDATE users SET email=? WHERE id=?').run(email, req.user.id);
@@ -261,7 +261,7 @@ router.post('/account/credentials', security.requireAuth, security.captchaRequir
   const password = String(req.body?.password || '');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Alamat email belum valid.' });
   if (password.length < 10 || password.length > 128) return res.status(400).json({ error: 'Kata sandi harus terdiri dari 10–128 karakter.' });
-  if (req.user.ptero_user_id) return res.status(409).json({ error: 'Email akun panel sudah dibuat dan tidak dapat diubah dari sini.' });
+  if (req.user.ptero_user_id && req.user.email) return res.status(409).json({ error: 'Email akun panel sudah dibuat dan tidak dapat diubah dari sini.' });
   const other = db.prepare('SELECT id FROM users WHERE email=? COLLATE NOCASE AND id!=?').get(email, req.user.id);
   if (other) return res.status(409).json({ error: 'Email sudah digunakan oleh akun lain.' });
   db.prepare('UPDATE users SET email=?,password_hash=? WHERE id=?').run(email, await bcrypt.hash(password, 12), req.user.id);
