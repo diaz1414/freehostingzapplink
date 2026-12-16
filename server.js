@@ -72,6 +72,19 @@ app.use('/vendor/fontawesome', express.static(path.join(__dirname, 'node_modules
 app.use('/vendor/lucide', express.static(path.join(__dirname, 'node_modules', 'lucide-static', 'icons'), { extensions: ['svg'] }));
 app.use('/vendor/motion', express.static(path.join(__dirname, 'node_modules', 'motion', 'dist')));
 
+const uploadRoot = path.join(__dirname, 'uploads');
+const ticketUploadDir = path.join(uploadRoot, 'tickets');
+fs.mkdirSync(uploadRoot, { recursive: true });
+fs.mkdirSync(ticketUploadDir, { recursive: true });
+const ticketImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 6 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, callback) => {
+    const allowed = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    callback(allowed.has(file.mimetype) ? null : Object.assign(new Error('Lampiran tiket hanya boleh JPG, PNG, atau WebP.'), { status: 400 }), allowed.has(file.mimetype));
+  }
+});
+
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
@@ -122,10 +135,74 @@ function startSession(req, user) {
   }));
 }
 function currentUser(req) { return db.prepare('SELECT * FROM users WHERE id=?').get(req.session.userId); }
-function makeTicket(userId, subject, message, category) {
-  const result = db.prepare('INSERT INTO tickets(user_id,subject,message,category) VALUES(?,?,?,?)')
-    .run(userId, subject, message, category);
-  return result.lastInsertRowid;
+function makeTicket(userId, subject, message, category, { recordInitialMessage = true } = {}) {
+  return db.transaction(() => {
+    const result = db.prepare('INSERT INTO tickets(user_id,subject,message,category) VALUES(?,?,?,?)')
+      .run(userId, subject, message, category);
+    if (recordInitialMessage) {
+      db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,source_key)
+        VALUES(?,?,'user',?,?)`).run(result.lastInsertRowid, userId, message, `ticket-${result.lastInsertRowid}-initial`);
+    }
+    return result.lastInsertRowid;
+  })();
+}
+function detectTicketImage(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { mime: 'image/jpeg', extension: '.jpg' };
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { mime: 'image/png', extension: '.png' };
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return { mime: 'image/webp', extension: '.webp' };
+  return null;
+}
+function saveTicketImage(file) {
+  if (!file) return null;
+  const detected = detectTicketImage(file.buffer);
+  if (!detected || detected.mime !== file.mimetype) throw Object.assign(new Error('Isi file tidak cocok dengan gambar JPG, PNG, atau WebP.'), { status: 400 });
+  const filename = `${Date.now()}-${crypto.randomBytes(12).toString('hex')}${detected.extension}`;
+  fs.writeFileSync(path.join(ticketUploadDir, filename), file.buffer, { flag: 'wx' });
+  return { filename, mime: detected.mime };
+}
+function deleteTicketImages(ticketId) {
+  const rows = db.prepare('SELECT attachment_path FROM ticket_messages WHERE ticket_id=? AND attachment_path IS NOT NULL').all(ticketId);
+  for (const row of rows) {
+    const filename = path.basename(row.attachment_path);
+    try { fs.unlinkSync(path.join(ticketUploadDir, filename)); } catch (error) { if (error.code !== 'ENOENT') console.error('ticket image cleanup failed:', error.message); }
+  }
+}
+function insertTicketMessage({ ticketId, senderId, senderRole, message, file }) {
+  const image = saveTicketImage(file);
+  try {
+    const result = db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,attachment_path,attachment_mime)
+      VALUES(?,?,?,?,?,?)`).run(ticketId, senderId || null, senderRole, message, image?.filename || null, image?.mime || null);
+    return result.lastInsertRowid;
+  } catch (error) {
+    if (image) { try { fs.unlinkSync(path.join(ticketUploadDir, image.filename)); } catch {} }
+    throw error;
+  }
+}
+function findTicketForRequest(req, ticketId) {
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id=?').get(Number(ticketId));
+  if (!ticket || (ticket.user_id !== req.user.id && req.user.role !== 'admin')) throw Object.assign(new Error('Tiket tidak ditemukan.'), { status: 404 });
+  return ticket;
+}
+function ticketSummaries(whereSql, params = []) {
+  return db.prepare(`SELECT t.id,t.user_id,t.subject,t.category,t.status,t.claimed_by,t.claimed_at,t.closed_at,t.created_at,t.updated_at,
+      u.username AS username,u.email AS email,cu.username AS claimed_by_username,
+      (SELECT COUNT(*) FROM ticket_messages m WHERE m.ticket_id=t.id) AS message_count,
+      (SELECT m.message FROM ticket_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) AS latest_message,
+      (SELECT m.attachment_path IS NOT NULL FROM ticket_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) AS latest_has_image,
+      (SELECT m.created_at FROM ticket_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) AS last_activity
+    FROM tickets t JOIN users u ON u.id=t.user_id LEFT JOIN users cu ON cu.id=t.claimed_by
+    ${whereSql}`).all(...params);
+}
+function ticketMessages(ticketId) {
+  return db.prepare(`SELECT m.id,m.ticket_id,m.sender_id,m.sender_role,m.message,m.attachment_path,m.attachment_mime,m.created_at,
+      COALESCE(u.username, CASE m.sender_role WHEN 'admin' THEN 'Admin' ELSE 'Pengguna' END) AS sender_name
+    FROM ticket_messages m LEFT JOIN users u ON u.id=m.sender_id
+    WHERE m.ticket_id=? ORDER BY m.id ASC LIMIT 500`).all(ticketId).map((message) => ({
+    id: message.id, ticketId: message.ticket_id, senderId: message.sender_id, senderRole: message.sender_role,
+    senderName: message.sender_name, message: message.message, createdAt: message.created_at,
+    imageUrl: message.attachment_path ? `/api/tickets/${message.ticket_id}/messages/${message.id}/image` : null,
+    imageMime: message.attachment_mime || null
+  }));
 }
 
 if (config.bootstrapAdminEmail && config.bootstrapAdminPassword && !db.prepare('SELECT id FROM users WHERE email=?').get(config.bootstrapAdminEmail)) {
@@ -461,6 +538,7 @@ app.get('/api/dashboard', security.requireAuth, asyncRoute(async (req, res) => {
   data.user.avatar = me.user.avatar;
   data.user.profile = me.user.profile;
   data.user.preferences = me.user.preferences;
+  data.tickets = ticketSummaries('WHERE t.user_id=? ORDER BY t.updated_at DESC,t.id DESC LIMIT 100', [req.user.id]);
   data.antifarm = antifarm.userSummary(req.user.id, identity);
   data.planHistory = db.prepare('SELECT id,plan_key,action,amount_idr,started_at,expires_at,note,created_at FROM plan_history WHERE user_id=? ORDER BY id DESC LIMIT 20').all(req.user.id);
   res.json(data);
@@ -671,19 +749,24 @@ app.post('/api/redemptions', security.requireAuth, security.actionLimiter, secur
 }));
 
 app.get('/api/tickets', security.requireAuth, (req, res) => {
-  res.json({ tickets: db.prepare('SELECT * FROM tickets WHERE user_id=? ORDER BY id DESC').all(req.user.id) });
+  res.json({ tickets: ticketSummaries('WHERE t.user_id=? ORDER BY t.updated_at DESC,t.id DESC LIMIT 100', [req.user.id]) });
 });
-app.post('/api/tickets', security.requireAuth, security.actionLimiter, security.captchaRequired, (req, res) => {
+app.post('/api/tickets', security.requireAuth, security.actionLimiter, ticketImageUpload.single('image'), security.captchaRequired, (req, res, next) => {
   const subject = String(req.body?.subject || '').trim().slice(0, 120);
   const message = String(req.body?.message || '').trim().slice(0, 4000);
   const category = ['support', 'technical', 'payment', 'egg_migration'].includes(req.body?.category) ? req.body.category : 'support';
   if (subject.length < 4 || message.length < 10) return res.status(400).json({ error: 'Subjek minimal 4 karakter dan isi tiket minimal 10 karakter.' });
-  const id = makeTicket(req.user.id, subject, message, category);
+  let id;
+  try {
+    id = makeTicket(req.user.id, subject, message, category, { recordInitialMessage: false });
+    insertTicketMessage({ ticketId: id, senderId: req.user.id, senderRole: 'user', message, file: req.file });
+  } catch (error) {
+    if (id) db.prepare('DELETE FROM tickets WHERE id=?').run(id);
+    return next(error);
+  }
   res.status(201).json({ id });
 });
 
-const uploadRoot = path.join(__dirname, 'uploads');
-fs.mkdirSync(uploadRoot, { recursive: true });
 const upload = multer({
   storage: multer.diskStorage({ destination: uploadRoot, filename: (req, file, callback) => callback(null, `${Date.now()}-${crypto.randomBytes(12).toString('hex')}${path.extname(file.originalname).toLowerCase()}`) }),
   limits: { fileSize: 4 * 1024 * 1024, files: 1 },
@@ -691,6 +774,42 @@ const upload = multer({
     const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
     callback(allowed.has(file.mimetype) ? null : Object.assign(new Error('Bukti pembayaran harus berupa JPG, PNG, WebP, atau PDF.'), { status: 400 }), allowed.has(file.mimetype));
   }
+});
+
+app.get('/api/tickets/:ticketId/messages', security.requireAuth, (req, res) => {
+  const ticket = findTicketForRequest(req, req.params.ticketId);
+  res.json({ ticket: { id: ticket.id, subject: ticket.subject, status: ticket.status, claimedBy: ticket.claimed_by }, messages: ticketMessages(ticket.id) });
+});
+app.post('/api/tickets/:ticketId/messages', security.requireAuth, security.actionLimiter, ticketImageUpload.single('image'), (req, res, next) => {
+  try {
+    const ticket = findTicketForRequest(req, req.params.ticketId);
+    const message = String(req.body?.message || '').trim().slice(0, 4000);
+    if (!message && !req.file) return res.status(400).json({ error: 'Tulis pesan atau lampirkan gambar.' });
+    const senderRole = req.user.role === 'admin' ? 'admin' : 'user';
+    if (senderRole === 'admin' && ticket.claimed_by && ticket.claimed_by !== req.user.id) {
+      return res.status(409).json({ error: 'Tiket ini sedang ditangani admin lain. Minta admin tersebut melepas claim terlebih dahulu.' });
+    }
+    const messageId = insertTicketMessage({ ticketId: ticket.id, senderId: req.user.id, senderRole, message, file: req.file });
+    db.prepare(`UPDATE tickets SET status='open',closed_at=NULL,updated_at=CURRENT_TIMESTAMP,
+      claimed_by=CASE WHEN ?='admin' AND claimed_by IS NULL THEN ? ELSE claimed_by END,
+      claimed_at=CASE WHEN ?='admin' AND claimed_by IS NULL THEN CURRENT_TIMESTAMP ELSE claimed_at END WHERE id=?`)
+      .run(senderRole, req.user.id, senderRole, ticket.id);
+    if (senderRole === 'admin') rewards.notify(ticket.user_id, 'ticket', 'Balasan baru dari admin', `Admin ${req.user.username} membalas tiket: ${ticket.subject}`, '/dashboard');
+    res.status(201).json({ ok: true, messageId });
+  } catch (error) { next(error); }
+});
+app.get('/api/tickets/:ticketId/messages/:messageId/image', security.requireAuth, (req, res) => {
+  const row = db.prepare(`SELECT m.attachment_path,m.attachment_mime,t.user_id FROM ticket_messages m
+    JOIN tickets t ON t.id=m.ticket_id WHERE t.id=? AND m.id=?`).get(Number(req.params.ticketId), Number(req.params.messageId));
+  if (!row || !row.attachment_path || (row.user_id !== req.user.id && req.user.role !== 'admin')) return res.sendStatus(404);
+  const filename = path.basename(row.attachment_path);
+  const imagePath = path.join(ticketUploadDir, filename);
+  if (!fs.existsSync(imagePath)) return res.sendStatus(404);
+  res.setHeader('Content-Type', ['image/jpeg', 'image/png', 'image/webp'].includes(row.attachment_mime) ? row.attachment_mime : 'application/octet-stream');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(imagePath);
 });
 
 app.post('/api/payments', security.requireAuth, security.actionLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
@@ -872,16 +991,37 @@ app.post('/api/admin/users/:id/coins', security.requireAdmin, security.captchaRe
   res.json({ balance: result });
 });
 app.get('/api/admin/tickets', security.requireAdmin, (req, res) => {
-  res.json({ tickets: db.prepare(`SELECT t.*,u.username,u.email FROM tickets t JOIN users u ON u.id=t.user_id ORDER BY
-    CASE t.status WHEN 'open' THEN 0 ELSE 1 END, t.id DESC LIMIT 300`).all() });
+  res.json({ tickets: ticketSummaries(`ORDER BY CASE t.status WHEN 'open' THEN 0 ELSE 1 END,
+    COALESCE(t.updated_at,t.created_at) DESC,t.id DESC LIMIT 300`) });
 });
-app.post('/api/admin/tickets/:id/reply', security.requireAdmin, security.captchaRequired, (req, res) => {
-  const reply = String(req.body?.reply || '').trim().slice(0, 4000);
-  const status = req.body?.status === 'closed' ? 'closed' : 'open';
-  if (!reply) return res.status(400).json({ error: 'Balasan tidak boleh kosong.' });
-  const result = db.prepare('UPDATE tickets SET admin_reply=?,status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?')
-    .run(reply, status, Number(req.params.id));
+app.post('/api/admin/tickets/:id/claim', security.requireAdmin, security.actionLimiter, (req, res) => {
+  const id = Number(req.params.id);
+  const ticket = db.prepare('SELECT id,status,claimed_by FROM tickets WHERE id=?').get(id);
+  if (!ticket) return res.status(404).json({ error: 'Tiket tidak ditemukan.' });
+  if (req.body?.release === true) {
+    if (ticket.claimed_by !== req.user.id) return res.status(409).json({ error: 'Tiket ini tidak diklaim oleh akun admin kamu.' });
+    db.prepare('UPDATE tickets SET claimed_by=NULL,claimed_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?').run(id);
+    return res.json({ ok: true, claimed: false });
+  }
+  if (ticket.status === 'closed') return res.status(409).json({ error: 'Buka kembali tiket sebelum mengklaimnya.' });
+  if (ticket.claimed_by && ticket.claimed_by !== req.user.id) return res.status(409).json({ error: 'Tiket sedang ditangani admin lain.' });
+  db.prepare(`UPDATE tickets SET claimed_by=?,claimed_at=COALESCE(claimed_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+    .run(req.user.id, id);
+  res.json({ ok: true, claimed: true });
+});
+app.post('/api/admin/tickets/:id/status', security.requireAdmin, security.actionLimiter, (req, res) => {
+  const status = String(req.body?.status || '');
+  if (!['open', 'closed'].includes(status)) return res.status(400).json({ error: 'Status tiket tidak valid.' });
+  const result = db.prepare(`UPDATE tickets SET status=?,closed_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+    .run(status, status === 'closed' ? new Date().toISOString() : null, Number(req.params.id));
   if (!result.changes) return res.status(404).json({ error: 'Tiket tidak ditemukan.' });
+  res.json({ ok: true, status });
+});
+app.delete('/api/admin/tickets/:id', security.requireAdmin, security.actionLimiter, (req, res) => {
+  const id = Number(req.params.id);
+  if (!db.prepare('SELECT id FROM tickets WHERE id=?').get(id)) return res.status(404).json({ error: 'Tiket tidak ditemukan.' });
+  deleteTicketImages(id);
+  db.prepare('DELETE FROM tickets WHERE id=?').run(id);
   res.json({ ok: true });
 });
 app.get('/api/admin/payments', security.requireAdmin, (req, res) => {
@@ -1005,7 +1145,7 @@ app.post('/api/admin/restore', security.requireAdmin, security.captchaRequired, 
     const users = source.prepare('SELECT * FROM users').all();
     const servers = source.prepare('SELECT * FROM servers').all();
     if (users.length > 50000 || servers.length > 100000) throw new Error('Backup melewati batas jumlah data yang didukung.');
-    const optionalTables = ['attendance', 'coin_ledger', 'redemptions', 'tickets', 'payments'];
+    const optionalTables = ['attendance', 'coin_ledger', 'redemptions', 'tickets', 'ticket_messages', 'payments'];
     const restoredData = Object.fromEntries(optionalTables.map((table) => [table, tableNames.has(table) ? source.prepare(`SELECT * FROM ${table}`).all() : []]));
     if (Object.values(restoredData).some((rows) => rows.length > 500000)) throw new Error('Backup berisi riwayat data melebihi batas yang didukung.');
     const checked = [];
@@ -1025,6 +1165,8 @@ app.post('/api/admin/restore', security.requireAdmin, security.captchaRequired, 
         db.prepare('DELETE FROM attendance WHERE user_id=?').run(userId);
         db.prepare('DELETE FROM coin_ledger WHERE user_id=?').run(userId);
         db.prepare('DELETE FROM redemptions WHERE user_id=?').run(userId);
+        const oldTicketIds = db.prepare('SELECT id FROM tickets WHERE user_id=?').all(userId);
+        for (const ticket of oldTicketIds) deleteTicketImages(ticket.id);
         db.prepare('DELETE FROM tickets WHERE user_id=?').run(userId);
         db.prepare('DELETE FROM payments WHERE user_id=?').run(userId);
       }
@@ -1075,10 +1217,31 @@ app.post('/api/admin/restore', security.requireAdmin, security.captchaRequired, 
           cost=excluded.cost,status=excluded.status,error=excluded.error,created_at=excluded.created_at,completed_at=excluded.completed_at`)
           .run({ server_id: null, error: null, status: 'pending', created_at: new Date().toISOString(), completed_at: null, ...row });
       }
+      const restoredTicketIds = new Map();
       for (const row of restoredData.tickets) {
-        db.prepare(`INSERT INTO tickets(user_id,subject,message,category,status,admin_reply,created_at,updated_at)
-          VALUES(@user_id,@subject,@message,@category,@status,@admin_reply,@created_at,@updated_at)`)
-          .run({ category: 'support', status: 'open', admin_reply: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), ...row });
+        const result = db.prepare(`INSERT INTO tickets(user_id,subject,message,category,status,admin_reply,claimed_by,claimed_at,closed_at,created_at,updated_at)
+          VALUES(@user_id,@subject,@message,@category,@status,@admin_reply,@claimed_by,@claimed_at,@closed_at,@created_at,@updated_at)`)
+          .run({ category: 'support', status: 'open', admin_reply: null, claimed_by: null, claimed_at: null, closed_at: null,
+            created_at: new Date().toISOString(), updated_at: new Date().toISOString(), ...row });
+        restoredTicketIds.set(Number(row.id), Number(result.lastInsertRowid));
+      }
+      for (const row of restoredData.ticket_messages) {
+        const ticketId = restoredTicketIds.get(Number(row.ticket_id));
+        if (!ticketId) continue;
+        const filename = row.attachment_path ? path.basename(row.attachment_path) : null;
+        const attachmentExists = filename && fs.existsSync(path.join(ticketUploadDir, filename));
+        db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,attachment_path,attachment_mime,created_at)
+          VALUES(@ticket_id,@sender_id,@sender_role,@message,@attachment_path,@attachment_mime,@created_at)`)
+          .run({ ...row, ticket_id: ticketId, attachment_path: attachmentExists ? filename : null,
+            attachment_mime: attachmentExists ? row.attachment_mime : null, created_at: row.created_at || new Date().toISOString() });
+      }
+      const ensureRestoredLegacyMessages = db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,source_key,created_at)
+        VALUES(?,?,?,?,?,?)`);
+      for (const row of restoredData.tickets) {
+        const ticketId = restoredTicketIds.get(Number(row.id));
+        if (!ticketId || db.prepare('SELECT 1 FROM ticket_messages WHERE ticket_id=? LIMIT 1').get(ticketId)) continue;
+        ensureRestoredLegacyMessages.run(ticketId, row.user_id, 'user', row.message || '', `restore-${ticketId}-user`, row.created_at || new Date().toISOString());
+        if (row.admin_reply) ensureRestoredLegacyMessages.run(ticketId, null, 'admin', row.admin_reply, `restore-${ticketId}-admin`, row.updated_at || row.created_at || new Date().toISOString());
       }
       for (const row of restoredData.payments) {
         const proofExists = row.proof_path && fs.existsSync(path.join(uploadRoot, path.basename(row.proof_path)));
@@ -1283,7 +1446,7 @@ app.get('/dashboard', (req, res) => res.sendFile(path.join(publicDir, 'index.htm
 app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint tidak ditemukan.' }));
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-  if (error instanceof multer.MulterError) return res.status(400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? `Ukuran file maksimal ${config.ptero.control.maxFileSizeMb} MB untuk unggahan Ruang Kontrol, 4 MB untuk bukti pembayaran, dan 100 MB untuk backup.` : 'Unggahan file tidak valid.' });
+  if (error instanceof multer.MulterError) return res.status(400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? `Ukuran file maksimal ${config.ptero.control.maxFileSizeMb} MB untuk Ruang Kontrol, 6 MB untuk gambar tiket, 4 MB untuk bukti pembayaran, dan 100 MB untuk backup.` : 'Unggahan file tidak valid.' });
   if (error.status) return apiError(res, error);
   console.error(error);
   return apiError(res, error);

@@ -2,7 +2,7 @@
   'use strict';
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { csrf: '', config: null, tab: 'users' };
+  const state = { csrf: '', config: null, tab: 'users', tickets: [], activeTicketId: null, adminId: null, ticketPollTimer: null, ticketScrollTop: 0, ticketNearBottom: true };
   const captchaDialog = $('#admin-captcha');
   const captchaForm = $('#admin-captcha-form');
 
@@ -74,7 +74,58 @@
   }
   async function loadTickets() {
     const { tickets } = await api('/api/admin/tickets');
-    $('#tickets-list').innerHTML = tickets.length ? tickets.map((ticket) => `<article class="admin-record"><div class="admin-record-head"><div><strong>#${ticket.id} · ${esc(ticket.subject)}</strong><small>${esc(ticket.username)} · ${esc(ticket.email || 'tanpa email')} · ${esc(ticket.category)} · ${esc(date(ticket.created_at))}</small></div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${esc(ticket.status)}</span></div><div class="admin-record-body">${esc(ticket.message)}${ticket.admin_reply ? `\n\nBalasan terakhir: ${esc(ticket.admin_reply)}` : ''}</div><form class="admin-reply" data-form="reply" data-ticket-id="${ticket.id}"><textarea name="reply" required maxlength="4000" placeholder="Tulis balasan untuk pengguna…"></textarea><select name="status"><option value="open" ${ticket.status === 'open' ? 'selected' : ''}>Tetap terbuka</option><option value="closed" ${ticket.status === 'closed' ? 'selected' : ''}>Tandai selesai</option></select><button class="mini-button">Kirim balasan</button></form></article>`).join('') : '<div class="empty-state">Belum ada tiket bantuan.</div>';
+    const oldPane = $('#admin-ticket-messages');
+    if (oldPane) {
+      state.ticketScrollTop = oldPane.scrollTop;
+      state.ticketNearBottom = oldPane.scrollHeight - oldPane.scrollTop - oldPane.clientHeight < 80;
+    }
+    state.tickets = tickets || [];
+    const inbox = state.tickets.length ? state.tickets.map((ticket) => {
+      const active = Number(ticket.id) === Number(state.activeTicketId);
+      const status = ticket.status === 'closed' ? 'Selesai' : ticket.claimed_by_username ? `Admin ${ticket.claimed_by_username}` : 'Belum di-claim';
+      const preview = ticket.latest_message || (ticket.latest_has_image ? 'Lampiran gambar' : 'Belum ada pesan');
+      return `<button class="ticket-inbox-item ${active ? 'active' : ''}" type="button" data-admin-ticket-select="${Number(ticket.id)}"><span class="ticket-inbox-top"><strong>#${Number(ticket.id)} · ${esc(ticket.subject)}</strong><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${ticket.status === 'closed' ? 'Selesai' : 'Terbuka'}</span></span><small>${esc(ticket.username)} · ${esc(ticket.category)}</small><span class="ticket-inbox-preview">${esc(preview)}${ticket.latest_has_image ? ' · 📎 gambar' : ''}</span><small>${esc(status)} · ${Number(ticket.message_count || 0)} pesan</small></button>`;
+    }).join('') : '<div class="empty-state">Belum ada tiket bantuan.</div>';
+    $('#tickets-list').innerHTML = `<div class="ticket-admin-layout"><section class="panel-box ticket-admin-inbox-panel"><div class="ticket-panel-title"><div><h3>Inbox tiket</h3><p>Pilih tiket untuk membuka percakapan.</p></div><button class="mini-button" data-refresh="tickets"><i class="fa-solid fa-rotate"></i> Segarkan</button></div><div class="ticket-inbox" id="admin-ticket-inbox">${inbox}</div></section><section class="ticket-chat" id="admin-ticket-chat"><div class="ticket-chat-empty"><i class="fa-regular fa-comments"></i><strong>Pilih tiket untuk membalas</strong><span>Claim tiket agar admin lain tahu kamu sedang menangani percakapan.</span></div></section></div>`;
+    if (state.activeTicketId && state.tickets.some((ticket) => Number(ticket.id) === Number(state.activeTicketId))) {
+      await loadAdminTicketThread(state.activeTicketId, { scrollToBottom: state.ticketNearBottom });
+    } else if (state.activeTicketId) state.activeTicketId = null;
+  }
+
+  async function loadAdminTicketThread(ticketId, { scrollToBottom = true } = {}) {
+    const pane = $('#admin-ticket-chat');
+    if (!pane) return;
+    state.activeTicketId = Number(ticketId);
+    const ticket = state.tickets.find((row) => Number(row.id) === Number(ticketId));
+    if (!ticket) return;
+    $('#admin-ticket-inbox')?.querySelectorAll('[data-admin-ticket-select]').forEach((button) => button.classList.toggle('active', Number(button.dataset.adminTicketSelect) === Number(ticketId)));
+    pane.innerHTML = '<div class="ticket-chat-empty"><i class="fa-solid fa-spinner fa-spin"></i><strong>Memuat percakapan…</strong></div>';
+    const result = await api(`/api/tickets/${encodeURIComponent(ticketId)}/messages`);
+    const claimAction = Number(ticket.claimed_by) === Number(state.adminId)
+      ? '<button class="mini-button" data-action="ticket-release" data-id="' + Number(ticket.id) + '">Lepas claim</button>'
+      : ticket.claimed_by
+        ? `<span class="ticket-claimed-label"><i class="fa-solid fa-user-check"></i> Diklaim ${esc(ticket.claimed_by_username || 'admin lain')}</span>`
+        : `<button class="mini-button" data-action="ticket-claim" data-id="${Number(ticket.id)}">Claim tiket</button>`;
+    const statusAction = ticket.status === 'closed'
+      ? `<button class="mini-button" data-action="ticket-reopen" data-id="${Number(ticket.id)}">Buka kembali</button>`
+      : `<button class="mini-button" data-action="ticket-close" data-id="${Number(ticket.id)}">Tutup tiket</button>`;
+    const messages = result.messages.map((message) => {
+      const mine = message.senderRole === 'admin' && Number(message.senderId) === Number(state.adminId);
+      const image = message.imageUrl ? `<a class="ticket-image-link" href="${esc(message.imageUrl)}" target="_blank" rel="noopener"><img src="${esc(message.imageUrl)}" alt="Lampiran percakapan" loading="lazy"></a>` : '';
+      const sender = message.senderRole === 'admin'
+        ? (message.senderName === 'Admin' ? 'Admin' : `Admin ${message.senderName}`)
+        : message.senderName;
+      return `<article class="ticket-message ${mine ? 'mine' : 'theirs'}"><div class="ticket-message-meta"><strong>${mine ? 'Kamu' : esc(sender)}</strong><time>${esc(date(message.createdAt))}</time></div>${message.message ? `<p>${esc(message.message)}</p>` : ''}${image}</article>`;
+    }).join('') || '<div class="empty-state">Belum ada pesan di tiket ini.</div>';
+    pane.innerHTML = `<header class="ticket-chat-head"><div><p>TIKET #${Number(ticket.id)} · ${esc(ticket.username)}${ticket.email ? ` · ${esc(ticket.email)}` : ''}</p><h3>${esc(ticket.subject)}</h3><small>${esc(ticket.category)} · dibuat ${esc(date(ticket.created_at))}</small></div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${ticket.status === 'closed' ? 'Selesai' : 'Terbuka'}</span></header><div class="ticket-admin-actions">${claimAction}${statusAction}<button class="mini-button danger" data-action="ticket-delete" data-id="${Number(ticket.id)}">Hapus tiket</button></div>${ticket.status === 'closed' ? '<div class="ticket-closed-note">Tiket ditutup. Admin dapat membukanya kembali untuk melanjutkan chat.</div>' : ''}<div class="ticket-chat-messages" id="admin-ticket-messages">${messages}</div><form class="ticket-chat-composer" data-form="ticket-reply" data-ticket-id="${Number(ticket.id)}"><textarea name="message" maxlength="4000" placeholder="Balas pesan pengguna…"></textarea><div class="ticket-composer-actions"><label class="ticket-attach-button"><i class="fa-solid fa-paperclip"></i> Gambar<input type="file" name="image" accept="image/jpeg,image/png,image/webp"></label><small>JPG, PNG, WebP · maks. 6 MB</small><button class="button button-dark button-small" type="submit">Balas <i class="fa-solid fa-arrow-up"></i></button></div></form>`;
+    const messagesPane = $('#admin-ticket-messages');
+    if (messagesPane) {
+      messagesPane.addEventListener('scroll', () => {
+        state.ticketScrollTop = messagesPane.scrollTop;
+        state.ticketNearBottom = messagesPane.scrollHeight - messagesPane.scrollTop - messagesPane.clientHeight < 80;
+      });
+      messagesPane.scrollTop = scrollToBottom ? messagesPane.scrollHeight : Math.min(state.ticketScrollTop, messagesPane.scrollHeight);
+    }
   }
   async function loadPayments() {
     const { payments } = await api('/api/admin/payments');
@@ -123,10 +174,32 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
   }
 
   document.addEventListener('click', async (event) => {
-    const tab = event.target.closest('[data-tab]'); if (tab) return showTab(tab.dataset.tab);
+    const tab = event.target.closest('[data-tab]');
+    if (tab) {
+      showTab(tab.dataset.tab);
+      if (tab.dataset.tab === 'tickets') loadTickets().catch((error) => toast(error.message, 'error'));
+      return;
+    }
+    const ticketSelect = event.target.closest('[data-admin-ticket-select]');
+    if (ticketSelect) return loadAdminTicketThread(Number(ticketSelect.dataset.adminTicketSelect)).catch((error) => toast(error.message, 'error'));
     const refresh = event.target.closest('[data-refresh]'); if (refresh) return refresh.dataset.refresh === 'tickets' ? loadTickets().catch((e) => toast(e.message, 'error')) : refresh.dataset.refresh === 'antifarm' ? loadAntifarm().catch((e) => toast(e.message, 'error')) : loadPayments().catch((e) => toast(e.message, 'error'));
     const action = event.target.closest('[data-action]'); if (!action) return;
     try {
+      if (['ticket-claim', 'ticket-release', 'ticket-close', 'ticket-reopen', 'ticket-delete'].includes(action.dataset.action)) {
+        const id = Number(action.dataset.id);
+        if (action.dataset.action === 'ticket-delete' && !window.confirm(`Hapus tiket #${id} beserta seluruh pesan dan lampirannya? Tindakan ini tidak dapat dibatalkan.`)) return;
+        if (action.dataset.action === 'ticket-claim') await api(`/api/admin/tickets/${id}/claim`, { method: 'POST', body: {} });
+        if (action.dataset.action === 'ticket-release') await api(`/api/admin/tickets/${id}/claim`, { method: 'POST', body: { release: true } });
+        if (action.dataset.action === 'ticket-close') await api(`/api/admin/tickets/${id}/status`, { method: 'POST', body: { status: 'closed' } });
+        if (action.dataset.action === 'ticket-reopen') await api(`/api/admin/tickets/${id}/status`, { method: 'POST', body: { status: 'open' } });
+        if (action.dataset.action === 'ticket-delete') {
+          await api(`/api/admin/tickets/${id}`, { method: 'DELETE' });
+          if (Number(state.activeTicketId) === id) state.activeTicketId = null;
+        }
+        toast(action.dataset.action === 'ticket-claim' ? 'Tiket berhasil di-claim.' : action.dataset.action === 'ticket-release' ? 'Claim tiket dilepas.' : action.dataset.action === 'ticket-close' ? 'Tiket ditutup.' : action.dataset.action === 'ticket-reopen' ? 'Tiket dibuka kembali.' : 'Tiket dan lampirannya dihapus.', 'success');
+        await Promise.all([refreshSummary(), loadTickets()]);
+        return;
+      }
       const captchaToken = await waitForCaptcha(); if (!captchaToken) return;
       let endpoint;
       let body = { captchaToken };
@@ -183,6 +256,18 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
     const kind = form.dataset.form;
     if (!kind) return;
     event.preventDefault();
+    if (kind === 'ticket-reply') {
+      const button = $('button[type="submit"]', form);
+      button.disabled = true;
+      try {
+        await api(`/api/tickets/${Number(form.dataset.ticketId)}/messages`, { method: 'POST', body: new FormData(form) });
+        form.reset();
+        toast('Balasan terkirim.', 'success');
+        await Promise.all([refreshSummary(), loadTickets()]);
+      } catch (error) { toast(error.message, 'error'); }
+      finally { button.disabled = false; }
+      return;
+    }
     try {
       const token = await waitForCaptcha(); if (!token) return;
       const values = Object.fromEntries(new FormData(form).entries());
@@ -227,7 +312,12 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
         return;
       }
       $('#admin-identity').textContent = `Admin · ${session.user.username}`;
+      state.adminId = Number(session.user.id);
       await refreshAll();
+      state.ticketPollTimer = setInterval(() => {
+        if (state.tab !== 'tickets' || document.visibilityState !== 'visible') return;
+        Promise.all([refreshSummary(), loadTickets()]).catch(() => {});
+      }, 7000);
     } catch (error) { toast(error.message, 'error'); }
   }
   init();

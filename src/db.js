@@ -81,6 +81,17 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE IF NOT EXISTS ticket_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    sender_role TEXT NOT NULL CHECK(sender_role IN ('user','admin')),
+    message TEXT NOT NULL DEFAULT '',
+    attachment_path TEXT,
+    attachment_mime TEXT,
+    source_key TEXT UNIQUE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
   CREATE TABLE IF NOT EXISTS payments (
     id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -247,6 +258,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_plan_history_user ON plan_history(user_id, id);
   CREATE INDEX IF NOT EXISTS idx_servers_user ON servers(user_id);
   CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+  CREATE INDEX IF NOT EXISTS idx_ticket_messages_ticket ON ticket_messages(ticket_id,id);
   CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_expire ON sessions(expire);
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
@@ -272,5 +284,30 @@ for (const [name, definition] of [
 ]) {
   if (!userColumns.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
 }
+
+const ticketColumns = new Set(db.prepare('PRAGMA table_info(tickets)').all().map((column) => column.name));
+for (const [name, definition] of [
+  ['claimed_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+  ['claimed_at', 'TEXT'],
+  ['closed_at', 'TEXT']
+]) {
+  if (!ticketColumns.has(name)) db.exec(`ALTER TABLE tickets ADD COLUMN ${name} ${definition}`);
+}
+
+// Convert legacy one-message tickets into chat threads exactly once.
+const legacyTickets = db.prepare('SELECT id,user_id,message,admin_reply,created_at,updated_at FROM tickets').all();
+const insertLegacyTicketMessage = db.prepare(`INSERT OR IGNORE INTO ticket_messages
+  (ticket_id,sender_id,sender_role,message,source_key,created_at) VALUES(?,?,?,?,?,?)`);
+const hasTicketMessages = db.prepare('SELECT 1 FROM ticket_messages WHERE ticket_id=? LIMIT 1');
+const migrateLegacyTickets = db.transaction(() => {
+  for (const ticket of legacyTickets) {
+    if (hasTicketMessages.get(ticket.id)) continue;
+    insertLegacyTicketMessage.run(ticket.id, ticket.user_id, 'user', ticket.message || '', `legacy-ticket-${ticket.id}-user`, ticket.created_at);
+    if (ticket.admin_reply) {
+      insertLegacyTicketMessage.run(ticket.id, null, 'admin', ticket.admin_reply, `legacy-ticket-${ticket.id}-admin`, ticket.updated_at || ticket.created_at);
+    }
+  }
+});
+migrateLegacyTickets();
 
 module.exports = db;
