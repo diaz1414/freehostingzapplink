@@ -36,6 +36,7 @@ const config = {
     key: process.env.PTERO_APP_KEY || '',
     clientKey: process.env.PTERO_CLIENT_KEY || '',
     panelUrl: (process.env.PTERO_PANEL_URL || process.env.PTERO_URL || '').replace(/\/$/, ''),
+    serverOwnerId: Number(process.env.PTERO_SERVER_OWNER_ID || 0),
     nodeId: Number(process.env.PTERO_NODE_ID || 0),
     eggId: Number(process.env.PTERO_EGG_ID || 0),
     allowedEggs: csv(process.env.PTERO_ALLOWED_EGGS).map(Number).filter(Number.isFinite),

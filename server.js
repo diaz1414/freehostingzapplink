@@ -610,11 +610,25 @@ app.post('/api/servers', security.requireAuth, security.actionLimiter, security.
     const identity = await pteroIdentity(req.user);
     credentials = identity.credentials;
     const name = String(req.body?.name || config.ptero.defaultName).trim().slice(0, 100) || config.ptero.defaultName;
+    const ownerId = config.ptero.serverOwnerId || identity.id;
+    if (ownerId !== identity.id && !ptero.controlConfigured()) {
+      throw new ptero.PteroError('PTERO_SERVER_OWNER_ID aktif, tetapi PTERO_CLIENT_KEY belum dikonfigurasi untuk memberikan akses server ke akun panel user.', 503);
+    }
     const panelServer = await ptero.createServer({
-      userId: identity.id, name, eggId,
+      userId: ownerId, name, eggId,
       limits: { memory: config.ptero.memory, disk: config.ptero.disk, cpu: config.ptero.cpu, swap: config.ptero.swap, io: config.ptero.io }
     });
     const a = ptero.attrs(panelServer);
+    if (ownerId !== identity.id) {
+      try {
+        if (!a.identifier) throw new Error('Panel tidak mengembalikan identifier server.');
+        await ptero.createSubuser(a.identifier, req.user.email, ptero.SUBUSER_PERMISSIONS.map(([permission]) => permission));
+      } catch (error) {
+        try { await ptero.deleteServer(a.id); }
+        catch (cleanupError) { console.error('Gagal membersihkan server setelah akses subuser gagal:', cleanupError.message); }
+        throw new ptero.PteroError(`Server gagal diberikan ke akun panel user: ${error.message}`, error.status || 502);
+      }
+    }
     db.prepare(`INSERT INTO servers(user_id,ptero_server_id,identifier,name,egg_id,memory_mb,disk_mb,cpu_percent,status)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(req.user.id, a.id, a.identifier || null, a.name || name, eggId,
       a.limits?.memory ?? config.ptero.memory, a.limits?.disk ?? config.ptero.disk, a.limits?.cpu ?? config.ptero.cpu,
