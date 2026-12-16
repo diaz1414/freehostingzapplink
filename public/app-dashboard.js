@@ -70,6 +70,7 @@
     data: null,
     socket: null,
     reconnectTimer: null,
+    attached: false,
     authed: false,
     connection: 'disconnected',
     console: [],
@@ -105,6 +106,8 @@
     });
     socket.addEventListener('close', () => {
       if (control.socket !== socket) return;
+      control.attached = false;
+      control.authed = false;
       control.connection = state.activeServer === serverId ? 'reconnecting' : 'disconnected';
       updateControlBadges();
       if (state.activeServer === serverId && state.user) {
@@ -121,6 +124,7 @@
       try { control.socket.close(); } catch { /* ignore */ }
       control.socket = null;
     }
+    control.attached = false;
     control.connection = 'disconnected';
     control.authed = false;
   }
@@ -129,6 +133,7 @@
     switch (msg.type) {
       case 'hello': break;
       case 'attached':
+        control.attached = true;
         control.connection = 'connecting';
         // Reset tampilan console agar buffer yang dikirim ulang tidak terduplikasi.
         control.console.length = 0;
@@ -334,7 +339,7 @@
           const input = $('input[name="command"]', event.target);
           const command = input.value.trim();
           if (!command) return;
-          if (control.socket?.readyState === WebSocket.OPEN) {
+          if (control.socket?.readyState === WebSocket.OPEN && control.attached) {
             control.socket.send(JSON.stringify({ type: 'command', command }));
           } else {
             api(`/api/servers/${id}/command`, { method: 'POST', body: { command } })
@@ -717,8 +722,9 @@
       if (signal === 'kill' && !window.confirm('Kill akan menghentikan server paksa. Lanjutkan?')) return;
       if (signal === 'stop' && !window.confirm('Stop server sekarang?')) return;
       try {
-        if (control.socket?.readyState === WebSocket.OPEN && control.authed) control.socket.send(JSON.stringify({ type: 'power', signal }));
-        else await api(`/api/servers/${control.serverId}/power`, { method: 'POST', body: { signal } });
+        // Use the acknowledged API request; the backend broadcasts the accepted signal
+        // to every open dashboard immediately, even while the Wings socket reconnects.
+        await api(`/api/servers/${control.serverId}/power`, { method: 'POST', body: { signal } });
         toast(`Sinyal ${signal} dikirim.`, 'success');
       } catch (error) { toast(error.message, 'error'); }
       return;

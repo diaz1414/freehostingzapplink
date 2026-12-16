@@ -348,7 +348,9 @@ function attachConnection(ws, user) {
           catch (error) { return send({ type: 'error', code: 'COMMAND_FAILED', message: error.message }); }
         }
         recordActivity(conn.serverId, conn.user.id, 'console.command', command.slice(0, 200));
-        broadcastToServer(conn.serverId, { type: 'console', lines: [`> ${command}`] });
+        const line = `> ${command}`;
+        pushConsole(conn.serverId, line);
+        broadcastToServer(conn.serverId, { type: 'console', lines: [line] });
         return;
       }
       if (message.type === 'power') {

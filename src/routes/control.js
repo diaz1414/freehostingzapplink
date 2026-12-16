@@ -105,6 +105,9 @@ router.post('/:id/power', security.requireAuth, security.actionLimiter, controlR
   const signal = String(req.body?.signal || '');
   await ptero.sendPower(server.identifier, signal);
   control.recordActivity(server.id, req.user.id, `power.${signal}`, '');
+  // Update every open dashboard as soon as Pterodactyl accepts the signal.
+  // This also covers browsers using the REST fallback while Wings is reconnecting.
+  control.broadcastToServer(server.id, { type: 'power', signal });
   res.json({ ok: true, signal });
 }));
 
@@ -113,6 +116,9 @@ router.post('/:id/command', security.requireAuth, security.actionLimiter, contro
   if (!command) return res.status(400).json({ error: 'Perintah tidak boleh kosong.' });
   await ptero.sendCommand(server.identifier, command);
   control.recordActivity(server.id, req.user.id, 'console.command', command.slice(0, 200));
+  const line = `> ${command}`;
+  control.pushConsole(server.id, line);
+  control.broadcastToServer(server.id, { type: 'console', lines: [line] });
   res.json({ ok: true });
 }));
 
