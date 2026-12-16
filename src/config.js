@@ -120,8 +120,18 @@ const config = {
     }
   },
   ads: {
+    // Adsterra (hanya di dashboard paket Free).
+    // Format didukung:
+    //  - 'script'   : script URL tunggal (banner/native dengan atOptions langsung di URL, atau script custom).
+    //  - 'banner'   : Display Banner (atOptions key + format 'iframe' + height) -> script invoke.js.
+    //  - 'native'   : Native Banner (atOptions key + format 'native' + height + width) -> script invoke.js.
+    //  - 'invoke'   : Popunder / Social Bar / In-Page Push -> cukup URL invoke.js (tanpa atOptions).
+    // Format 'auto' menebak dari URL: invoke.js + zoneId -> 'invoke' (popunder/social bar), selain itu 'script'.
     scriptUrl: process.env.ADSTERRA_SCRIPT_URL || '',
     zoneId: process.env.ADSTERRA_ZONE_ID || '',
+    format: (process.env.ADSTERRA_FORMAT || 'auto').toLowerCase(),
+    width: int(process.env.ADSTERRA_WIDTH, 0),
+    height: int(process.env.ADSTERRA_HEIGHT, 0),
     detectAntiAdblock: bool(process.env.AD_DETECT_ANTI_ADBLOCK, true)
   },
   antiFarm: {

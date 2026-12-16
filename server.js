@@ -264,7 +264,7 @@ app.get('/api/config', (req, res) => res.json({
   subscription: { priceIdr: config.payment.subscriptionPrice, days: config.payment.subscriptionDays },
   qris: { available: Boolean(config.payment.staticPayload), dynamic: Boolean(config.payment.staticPayload && config.payment.dynamicEnabled), instructions: config.payment.manualInstructions },
   paymentGateways: { wijayapay: wijayapay.configured(), qrisnamis: Boolean(config.payment.staticPayload && config.payment.dynamicEnabled), qrisHook: Boolean(config.payment.webhookSecret), defaultMethod: wijayapay.configured() ? (wijayapay.normalizePaymentCode(config.payment.wijayapay.codePayment) || 'QRIS') : 'QRIS', channels: wijayapay.configured() ? wijayapay.listChannels() : [] },
-  ads: { scriptUrl: config.ads.scriptUrl, zoneId: config.ads.zoneId, detectAntiAdblock: config.ads.detectAntiAdblock },
+  ads: { scriptUrl: config.ads.scriptUrl, zoneId: config.ads.zoneId, format: config.ads.format, width: config.ads.width, height: config.ads.height, detectAntiAdblock: config.ads.detectAntiAdblock },
   antiFarm: { enabled: config.antiFarm.enabled },
   avatar: { characterBaseUrl: config.avatar.characterBaseUrl, characterStyle: config.avatar.characterStyle }
 }));
