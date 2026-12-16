@@ -48,12 +48,12 @@ function csrfProtection(req, res, next) {
 }
 
 function requireAuth(req, res, next) {
-  if (!req.session.userId) return res.status(401).json({ error: 'Silakan masuk untuk melanjutkan.' });
+  if (!req.session.userId) return res.status(401).json({ error: 'Silakan masuk untuk melanjutkan.', code: 'AUTH_REQUIRED' });
   req.user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.session.userId);
-  if (!req.user) return req.session.destroy(() => res.status(401).json({ error: 'Sesi akun tidak ditemukan.' }));
+  if (!req.user) return req.session.destroy(() => res.status(401).json({ error: 'Sesi akun tidak ditemukan.', code: 'AUTH_REQUIRED' }));
   if (req.user.status === 'suspended') return req.session.destroy(() => {
     res.clearCookie('zapplink.sid', { httpOnly: true, sameSite: 'lax', secure: config.env === 'production' });
-    res.status(403).json({ error: 'Akun ini ditangguhkan. Hubungi admin melalui kanal dukungan.' });
+    res.status(403).json({ error: 'Akun ini ditangguhkan. Hubungi admin melalui kanal dukungan.', code: 'ACCOUNT_SUSPENDED' });
   });
   next();
 }

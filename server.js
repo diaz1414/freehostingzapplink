@@ -134,17 +134,19 @@ function startSession(req, user) {
     req.session.save((saveError) => saveError ? reject(saveError) : resolve());
   }));
 }
-function currentUser(req) { return db.prepare('SELECT * FROM users WHERE id=?').get(req.session.userId); }
+function currentUser(req) {
+  const userId = req.session?.userId;
+  if (userId === undefined || userId === null) return null;
+  return db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+}
 function makeTicket(userId, subject, message, category, { recordInitialMessage = true } = {}) {
-  return db.transaction(() => {
-    const result = db.prepare('INSERT INTO tickets(user_id,subject,message,category) VALUES(?,?,?,?)')
-      .run(userId, subject, message, category);
-    if (recordInitialMessage) {
-      db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,source_key)
-        VALUES(?,?,'user',?,?)`).run(result.lastInsertRowid, userId, message, `ticket-${result.lastInsertRowid}-initial`);
-    }
-    return result.lastInsertRowid;
-  })();
+  const result = db.prepare('INSERT INTO tickets(user_id,subject,message,category) VALUES(?,?,?,?)')
+    .run(userId, subject, message, category);
+  if (recordInitialMessage) {
+    db.prepare(`INSERT INTO ticket_messages(ticket_id,sender_id,sender_role,message,source_key)
+      VALUES(?,?,'user',?,?)`).run(result.lastInsertRowid, userId, message, `ticket-${result.lastInsertRowid}-initial`);
+  }
+  return result.lastInsertRowid;
 }
 function detectTicketImage(buffer) {
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { mime: 'image/jpeg', extension: '.jpg' };
@@ -447,7 +449,7 @@ app.get('/api/auth/discord/callback', asyncRoute(async (req, res) => {
   if (user.status === 'suspended') return res.redirect('/?authError=suspended');
   await startSession(req, user);
   await settleReferral(req, user);
-  res.redirect('/dashboard');
+  res.redirect('/');
 }));
 
 app.post('/api/auth/telegram/prepare', security.authLimiter, security.captchaRequired, (req, res) => {
@@ -471,7 +473,7 @@ app.get('/api/auth/telegram/callback', asyncRoute(async (req, res) => {
   if (user.status === 'suspended') return res.redirect('/?authError=suspended');
   await startSession(req, user);
   await settleReferral(req, user);
-  res.redirect('/dashboard');
+  res.redirect('/');
 }));
 
 app.post('/api/auth/telegram', security.authLimiter, security.captchaRequired, asyncRoute(async (req, res) => {
@@ -1442,7 +1444,11 @@ if (config.discord.botToken) {
 
 app.use(express.static(publicDir, { extensions: ['html'] }));
 app.get('/admin', (req, res) => res.sendFile(path.join(publicDir, 'admin.html')));
-app.get('/dashboard', (req, res) => res.sendFile(path.join(publicDir, 'index.html')));
+const dashboardShell = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8')
+  .replace('<body>', '<body class="dashboard-route dashboard-pending">')
+  .replace('<main id="public-view">', '<main id="public-view" hidden>')
+  .replace('<main id="dashboard-view" hidden></main>', '<main id="dashboard-view"><div class="dashboard-route-loading" role="status"><i class="fa-solid fa-circle-notch fa-spin"></i><span>Memuat dashboard…</span></div></main>');
+app.get('/dashboard', (req, res) => res.type('html').send(dashboardShell));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint tidak ditemukan.' }));
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);

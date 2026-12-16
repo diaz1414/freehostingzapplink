@@ -36,7 +36,13 @@ async function request(method, endpoint, body) {
   try { data = raw ? JSON.parse(raw) : null; } catch { data = { raw }; }
   if (!response.ok) {
     const detail = data?.errors?.map((item) => item.detail || item.code).filter(Boolean).join('; ');
-    throw new PteroError(detail || `Pterodactyl menolak permintaan (${response.status}).`, response.status, data);
+    const rawMessage = detail || data?.error || '';
+    const message = response.status === 401 || /unauthenticated/i.test(rawMessage)
+      ? 'Pterodactyl menolak PTERO_APP_KEY. Buat Application API key baru (biasanya diawali ptla_) dan perbarui nilainya di environment hosting.'
+      : response.status === 403
+        ? 'PTERO_APP_KEY tidak memiliki izin Application API yang diperlukan untuk membaca server, node, atau allocation.'
+        : rawMessage || `Pterodactyl menolak permintaan (${response.status}).`;
+    throw new PteroError(message, response.status, data);
   }
   return data;
 }
@@ -351,7 +357,13 @@ async function clientFetch(url, { method = 'GET', headers = {}, body, timeout = 
   try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
   if (!response.ok) {
     const detail = data?.errors?.map((item) => item.detail || item.code).filter(Boolean).join('; ');
-    throw new ClientApiError(detail || data?.error || `Panel menolak permintaan (${response.status}).`, response.status >= 500 ? 502 : response.status, data);
+    const rawMessage = detail || data?.error || '';
+    const message = response.status === 401 || /unauthenticated/i.test(rawMessage)
+      ? 'Pterodactyl menolak PTERO_CLIENT_KEY. Buat Client API key baru (biasanya diawali ptlc_) dan perbarui nilainya di environment hosting.'
+      : response.status === 403
+        ? 'PTERO_CLIENT_KEY tidak memiliki izin yang dibutuhkan. Gunakan Client API key milik admin panel dengan izin akses server.'
+        : rawMessage || `Panel menolak permintaan (${response.status}).`;
+    throw new ClientApiError(message, response.status >= 500 ? 502 : response.status, data);
   }
   return data;
 }

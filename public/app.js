@@ -71,7 +71,8 @@
     if (!response.ok) {
       const apiError = new Error(typeof result === 'object' ? result.error : result || 'Permintaan tidak dapat diproses.');
       apiError.status = response.status;
-      if (response.status === 401 && state.user) {
+      apiError.code = typeof result === 'object' ? result.code : undefined;
+      if (response.status === 401 && apiError.code === 'AUTH_REQUIRED' && state.user) {
         state.user = null;
         if (/^\/dashboard\/?$/.test(location.pathname)) history.replaceState({}, '', '/');
         showLanding();
@@ -108,7 +109,8 @@
         await api('/api/referrals/capture', { method: 'POST', body: { code: referralCode } });
         history.replaceState({}, '', location.pathname + location.hash);
       }
-      await updateHealth();
+      // Status panel tidak perlu menahan pemulihan sesi atau tampilan dashboard.
+      updateHealth();
       const session = await api('/api/me');
       state.csrf = session.csrfToken || state.csrf;
       state.user = session.user;
@@ -123,6 +125,7 @@
       if (authError) toast(authError === 'discord_email' ? 'Discord tidak membagikan email terverifikasi.' : authError === 'telegram_invalid' ? 'Login Telegram tidak valid, batal, atau captcha sudah kedaluwarsa.' : authError === 'suspended' ? 'Akun ditangguhkan. Hubungi admin melalui kanal dukungan.' : 'Login Discord dibatalkan atau tidak dapat diverifikasi.', 'error');
     } catch (error) {
       toast(error.message, 'error');
+      if (/^\/dashboard\/?$/.test(location.pathname) && !state.user) showLanding();
     }
   }
 
@@ -188,6 +191,7 @@
 
   function showLanding() {
     document.body.classList.remove('dashboard-route');
+    document.body.classList.remove('dashboard-pending');
     $('#public-view').hidden = false;
     $('#dashboard-view').hidden = true;
     $('#login-open').hidden = Boolean(state.user);
@@ -195,6 +199,13 @@
     $('#coin-dashboard-link').textContent = state.user ? 'Buka dashboard →' : 'Masuk untuk mulai →';
     setAdminVisibility(state.user);
     applyTheme(state.user);
+  }
+
+  function showDashboardLoading() {
+    document.body.classList.add('dashboard-route', 'dashboard-pending');
+    $('#public-view').hidden = true;
+    $('#dashboard-view').hidden = false;
+    $('#dashboard-view').innerHTML = '<div class="dashboard-route-loading" role="status"><i class="fa-solid fa-circle-notch fa-spin"></i><span>Memuat dashboard…</span></div>';
   }
 
   async function loadCaptcha(container, options = {}) {
@@ -329,12 +340,14 @@
       const result = await api(`/api/auth/${mode}`, { method: 'POST', body });
       state.user = result.user; state.csrf = result.csrfToken || state.csrf;
       applyTheme(state.user); setAdminVisibility(state.user);
-      authDialog.close(); toast(mode === 'register' ? 'Akun berhasil dibuat.' : 'Berhasil masuk.', 'success');
-      if (!/^\/dashboard\/?$/.test(location.pathname)) {
-        location.assign('/dashboard');
-        return;
+      authDialog.close();
+      toast(mode === 'register' ? 'Akun berhasil dibuat.' : 'Berhasil masuk.', 'success');
+      if (/^\/dashboard\/?$/.test(location.pathname)) {
+        showDashboardLoading();
+        await loadDashboard();
+      } else {
+        showLanding();
       }
-      await loadDashboard();
     } catch (error) {
       toast(error.message, 'error');
       await setupAuthCaptcha(mode);
@@ -466,6 +479,7 @@
       state.dashboard.paymentCatalog = paymentCatalog.items || [];
       state.tickets = data.tickets || [];
       document.body.classList.add('dashboard-route');
+      document.body.classList.remove('dashboard-pending');
       $('#public-view').hidden = true;
       $('#dashboard-view').hidden = false;
       $('#login-open').hidden = true;
@@ -483,10 +497,13 @@
       installAd(data.user);
       scheduleAdblockProbe();
     } catch (error) {
-      if (error.status === 403) {
+      if (error.code === 'ACCOUNT_SUSPENDED') {
         state.user = null;
         if (/^\/dashboard\/?$/.test(location.pathname)) history.replaceState({}, '', '/');
         showLanding();
+      } else if (/^\/dashboard\/?$/.test(location.pathname) && $('#dashboard-view')) {
+        $('#dashboard-view').hidden = false;
+        $('#dashboard-view').innerHTML = '<div class="dashboard-route-loading dashboard-route-error"><i class="fa-solid fa-triangle-exclamation"></i><strong>Dashboard belum dapat dimuat.</strong><span>Periksa koneksi lalu coba lagi.</span><button class="button button-dark" data-action="dashboard-retry">Coba lagi</button></div>';
       }
       toast(error.message, 'error');
     }
@@ -734,6 +751,7 @@
     const action = event.target.closest('[data-action]');
     if (!action) return;
     try {
+      if (action.dataset.action === 'dashboard-retry') { await loadDashboard(); return; }
       if (action.dataset.action === 'logout') {
         await api('/api/auth/logout', { method: 'POST', body: {} });
         state.user = null;

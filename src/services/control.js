@@ -130,6 +130,8 @@ function connectUpstream(conn) {
     } catch (error) {
       safeSend(conn.ws, { type: 'error', code: 'UPSTREAM_AUTH', message: error.message || 'Gagal membuka console server.' });
       safeSend(conn.ws, { type: 'status', connection: 'disconnected' });
+      // Auth/key errors cannot recover by reconnecting; stop retrying to avoid repeated error toasts.
+      if ([401, 403].includes(Number(error.status))) { stopped = true; return; }
       scheduleReconnect();
     }
   }
