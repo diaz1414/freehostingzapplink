@@ -993,7 +993,7 @@ app.post('/api/admin/restore', security.requireAdmin, security.captchaRequired, 
   if (!req.file) return res.status(400).json({ error: 'Pilih file backup .sqlite.' });
   let source;
   try {
-    source = new (require('better-sqlite3'))(req.file.path, { readonly: true, fileMustExist: true, timeout: 5000 });
+    source = require('./src/sqlite').openDatabase(req.file.path, { readonly: true, fileMustExist: true, timeout: 5000 });
     if (source.pragma('quick_check', { simple: true }) !== 'ok') throw new Error('File SQLite tidak lolos pemeriksaan integritas.');
     const tableNames = new Set(source.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name));
     if (!tableNames.has('users') || !tableNames.has('servers')) throw new Error('Backup harus memiliki tabel users dan servers.');
