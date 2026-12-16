@@ -149,12 +149,21 @@
     $('#payments-list').innerHTML = payments.length ? payments.map((payment) => `<article class="admin-record"><div class="admin-record-head"><div><strong>${esc(payment.id)} · ${esc(money(payment.amount_idr))}</strong><small>${esc(payment.username)} · ${esc(payment.email || 'tanpa email')} · ${esc(date(payment.created_at))}</small></div><span class="status-badge ${payment.status === 'paid' ? '' : 'status-warn'}">${esc(payment.status)}</span></div><div class="admin-record-body">Produk: ${esc(payment.kind)}${payment.proof_path ? `\nBukti pembayaran: tersedia` : '\nBukti pembayaran: belum ada'}</div><div class="admin-payment-actions">${payment.proof_path ? `<a class="mini-button" href="/api/admin/payments/${encodeURIComponent(payment.id)}/proof" target="_blank" rel="noopener">Lihat bukti <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}${['pending','manual_review'].includes(payment.status) ? `<button class="mini-button" data-action="approve-payment" data-id="${esc(payment.id)}">Setujui</button><button class="mini-button danger" data-action="reject-payment" data-id="${esc(payment.id)}">Tolak</button>` : ''}</div></article>`).join('') : '<div class="empty-state">Belum ada tagihan.</div>';
   }
   async function loadEggSettings() {
-    const data = await api('/api/admin/eggs');
-    state.eggSettings = data;
     const note = $('#egg-settings-note');
+    const list = $('#egg-settings-list');
+    note.textContent = 'Mengambil daftar egg dari panel Pterodactyl…';
+    list.innerHTML = '<div class="empty-state">Memuat egg…</div>';
+    let data;
+    try { data = await api('/api/admin/eggs'); }
+    catch (error) {
+      note.textContent = 'Daftar egg belum berhasil dimuat.';
+      list.innerHTML = `<div class="empty-state egg-load-error"><span>${esc(error.message)}</span><button class="mini-button" type="button" data-action="egg-retry">Coba lagi</button></div>`;
+      return;
+    }
+    state.eggSettings = data;
     if (!data.configured) {
       note.textContent = 'Pterodactyl belum dikonfigurasi, jadi daftar egg belum bisa dibaca.';
-      $('#egg-settings-list').innerHTML = '<div class="empty-state">Hubungkan panel Pterodactyl terlebih dahulu.</div>';
+      list.innerHTML = '<div class="empty-state">Hubungkan panel Pterodactyl terlebih dahulu.</div>';
       return;
     }
     const count = (data.selectedEggIds || []).length;
@@ -164,7 +173,7 @@
     if (data.environmentAllowlist?.length) note.textContent += ` Daftar dibatasi juga oleh PTERO_ALLOWED_EGGS (${data.environmentAllowlist.join(', ')}).`;
     const selected = new Set((data.selectedEggIds || []).map(Number));
     const eggs = data.eggs || [];
-    $('#egg-settings-list').innerHTML = eggs.length ? eggs.map((egg) => `<label class="admin-egg-option"><input type="checkbox" name="eggIds" value="${Number(egg.id)}" ${selected.has(Number(egg.id)) ? 'checked' : ''}><span><strong>${esc(egg.name)}</strong><small>${esc(egg.nest || 'Nest tidak diketahui')} · ${esc(egg.runtime?.label || 'Lainnya')}${egg.image ? ` · ${esc(String(egg.image).split('/').pop())}` : ''}</small></span></label>`).join('') : '<div class="empty-state">Panel belum memiliki egg yang bisa dipakai.</div>';
+    list.innerHTML = eggs.length ? eggs.map((egg) => `<label class="admin-egg-option"><input type="checkbox" name="eggIds" value="${Number(egg.id)}" ${selected.has(Number(egg.id)) ? 'checked' : ''}><span><strong>${esc(egg.name)}</strong><small>${esc(egg.nest || 'Nest tidak diketahui')} · ${esc(egg.runtime?.label || 'Lainnya')}${egg.image ? ` · ${esc(String(egg.image).split('/').pop())}` : ''}</small></span></label>`).join('') : '<div class="empty-state">Panel belum memiliki egg yang bisa dipakai.</div>';
   }
 
   async function refreshAll() { await Promise.all([refreshSummary(), loadUsers($('#user-search input')?.value || ''), loadTickets(), loadPayments(), loadAntifarm(), loadPlans()]); }
@@ -212,7 +221,7 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
     if (tab) {
       showTab(tab.dataset.tab);
       if (tab.dataset.tab === 'tickets') loadTickets().catch((error) => toast(error.message, 'error'));
-      if (tab.dataset.tab === 'eggs') loadEggSettings().catch((error) => toast(error.message, 'error'));
+      if (tab.dataset.tab === 'eggs') loadEggSettings();
       return;
     }
     const ticketSelect = event.target.closest('[data-admin-ticket-select]');
@@ -220,6 +229,7 @@ Sampai: ${esc(date(r.expires_at))}` : ''}</div><div class="admin-payment-actions
     const refresh = event.target.closest('[data-refresh]'); if (refresh) return refresh.dataset.refresh === 'tickets' ? loadTickets().catch((e) => toast(e.message, 'error')) : refresh.dataset.refresh === 'antifarm' ? loadAntifarm().catch((e) => toast(e.message, 'error')) : loadPayments().catch((e) => toast(e.message, 'error'));
     const action = event.target.closest('[data-action]'); if (!action) return;
     try {
+      if (action.dataset.action === 'egg-retry') { await loadEggSettings(); return; }
       if (['ticket-claim', 'ticket-release', 'ticket-close', 'ticket-reopen', 'ticket-delete'].includes(action.dataset.action)) {
         const id = Number(action.dataset.id);
         if (action.dataset.action === 'ticket-delete' && !window.confirm(`Hapus tiket #${id} beserta seluruh pesan dan lampirannya? Tindakan ini tidak dapat dibatalkan.`)) return;

@@ -233,10 +233,21 @@ async function listAllowedEggs() {
   const explicit = config.ptero.allowedEggs.length > 0;
   const allowed = new Set(config.ptero.allowedEggs);
   const output = [];
-  for (const nest of nests?.data || []) {
-    const nestData = attrs(nest);
-    const eggs = await request('GET', `/nests/${nestData.id}/eggs?per_page=100`);
-    for (const item of eggs?.data || []) {
+  const nestList = (nests?.data || []).map(attrs);
+  const nestEggs = new Array(nestList.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(6, nestList.length) }, async () => {
+    while (true) {
+      const index = cursor++;
+      if (index >= nestList.length) return;
+      const nestData = nestList[index];
+      const result = await request('GET', `/nests/${nestData.id}/eggs?per_page=100`);
+      nestEggs[index] = { nestData, eggs: result?.data || [] };
+    }
+  });
+  await Promise.all(workers);
+  for (const { nestData, eggs } of nestEggs) {
+    for (const item of eggs) {
       const egg = attrs(item);
       // Auto-detect: bila PTERO_ALLOWED_EGGS dikosongkan, SEMUA egg di panel tersedia.
       // Jika diisi, hanya egg yang terdaftar yang ditampilkan.
