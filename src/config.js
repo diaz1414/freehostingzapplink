@@ -63,7 +63,7 @@ const config = {
       consoleBufferLines: Math.max(50, int(process.env.PTERO_CONSOLE_BUFFER_LINES, 400)),
       // Allowlist upload: kosong = izinkan semua.
       uploadAllowedExtensions: csv(process.env.PTERO_UPLOAD_ALLOWLIST).map((ext) => ext.toLowerCase().replace(/^\./, '')),
-      // Header Origin yang dikirim saat membuka WebSocket Wings (jika panel di balik proxy).
+      // Override Origin untuk Wings; bila kosong, Ruang Kontrol memakai origin PTERO_PANEL_URL/PTERO_URL.
       wsOrigin: process.env.PTERO_WS_ORIGIN || ''
     }
   },

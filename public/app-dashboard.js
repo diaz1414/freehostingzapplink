@@ -148,7 +148,7 @@
       case 'state': updateServerState(msg.state); break;
       case 'power': updateServerState({ start: 'starting', restart: 'restarting', stop: 'stopping', kill: 'stopping' }[msg.signal] || 'unknown'); break;
       case 'job': handleJob(msg.job); break;
-      case 'error': toast(msg.message || 'Kendala pada console.', 'error'); if (msg.code === 'UPSTREAM_AUTH' || msg.code === 'NOT_CONFIGURED') { control.connection = 'disconnected'; updateControlBadges(); } break;
+      case 'error': toast(msg.message || 'Kendala pada console.', 'error'); if (['UPSTREAM_AUTH', 'UPSTREAM_REJECTED', 'NOT_CONFIGURED'].includes(msg.code)) { control.connection = 'disconnected'; updateControlBadges(); } break;
       default: break;
     }
   }

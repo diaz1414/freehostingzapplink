@@ -92,6 +92,7 @@ function connectUpstream(conn) {
   let upstream = null;
   let reconnectTimer = null;
   let stopped = false;
+  let connectionErrorReported = false;
 
   async function open() {
     if (stopped) return;
@@ -100,8 +101,12 @@ function connectUpstream(conn) {
       const creds = await ptero.getWebsocketCredentials(identity);
       if (stopped) return;
       const wsOptions = { handshakeTimeout: 12000, perMessageDeflate: false };
-      if (config.ptero.control.wsOrigin) wsOptions.origin = config.ptero.control.wsOrigin;
+      let wsOrigin = '';
+      try { wsOrigin = new URL(config.ptero.control.wsOrigin || config.ptero.panelUrl || config.ptero.url).origin; }
+      catch { /* ws origin is optional when panel URL is unavailable */ }
+      if (wsOrigin) wsOptions.origin = wsOrigin;
       upstream = new WebSocket(creds.socket, wsOptions);
+      let rejectedHandshake = false;
 
       upstream.on('open', () => {
         if (stopped) { try { upstream.close(); } catch { /* ignore */ } return; }
@@ -125,8 +130,33 @@ function connectUpstream(conn) {
         reconnectTimer = setTimeout(() => { open().catch(() => scheduleReconnect()); }, 3000);
       });
 
+      upstream.on('unexpected-response', (request, response) => {
+        rejectedHandshake = true;
+        const status = Number(response.statusCode) || 0;
+        response.resume();
+        if (status === 401 || status === 403) {
+          stopped = true;
+          clearTimeout(reconnectTimer);
+          const message = status === 403
+            ? 'Wings menolak koneksi console (403). Periksa Origin panel di konfigurasi node atau atur PTERO_WS_ORIGIN.'
+            : 'Wings menolak token koneksi console (401). Periksa sinkronisasi panel dan node.';
+          console.error(`Console WebSocket ditolak Wings dengan HTTP ${status} untuk server ${server.ptero_server_id}.`);
+          safeSend(conn.ws, { type: 'error', code: 'UPSTREAM_REJECTED', message });
+          safeSend(conn.ws, { type: 'status', connection: 'disconnected' });
+          upstream.terminate();
+          return;
+        }
+        safeSend(conn.ws, { type: 'error', code: 'UPSTREAM', message: `Wings menolak handshake console (HTTP ${status || 'unknown'}).` });
+        upstream.terminate();
+        scheduleReconnect();
+      });
+
       upstream.on('error', (error) => {
-        safeSend(conn.ws, { type: 'error', code: 'UPSTREAM', message: `Koneksi console terputus: ${error.message}` });
+        if (rejectedHandshake || stopped) return;
+        if (!connectionErrorReported) {
+          connectionErrorReported = true;
+          safeSend(conn.ws, { type: 'error', code: 'UPSTREAM', message: `Koneksi console terputus: ${error.message}` });
+        }
       });
     } catch (error) {
       safeSend(conn.ws, { type: 'error', code: 'UPSTREAM_AUTH', message: error.message || 'Gagal membuka console server.' });
