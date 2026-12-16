@@ -102,7 +102,6 @@ async function getServer(serverId) {
 }
 
 async function createServer({ userId, name, eggId, limits }) {
-  if (!config.ptero.nodeId) throw new PteroError('Atur PTERO_NODE_ID untuk mengaktifkan deploy.', 503);
   const egg = await getEggConfig(eggId);
   const payload = {
     name: String(name).slice(0, 100), user: userId, egg: eggId,
@@ -131,16 +130,70 @@ async function createServer({ userId, name, eggId, limits }) {
   return attrs(result);
 }
 
-async function firstAllocation() {
-  let endpoint = `/nodes/${config.ptero.nodeId}/allocations?per_page=100`;
+function nextPageEndpoint(result) {
+  const link = result?.meta?.pagination?.links?.next;
+  return link ? link.replace(config.ptero.url, '').replace('/api/application', '') : null;
+}
+
+async function listApplicationCollection(firstEndpoint) {
+  const collected = [];
+  let endpoint = firstEndpoint;
   while (endpoint) {
     const result = await request('GET', endpoint);
-    const free = (result?.data || []).map(attrs).find((allocation) => allocation.assigned === false || allocation.server_id == null);
-    if (free) return free.id;
-    const next = result?.meta?.pagination?.links?.next;
-    endpoint = next ? next.replace(config.ptero.url, '').replace('/api/application', '') : null;
+    collected.push(...(result?.data || []).map(attrs));
+    endpoint = nextPageEndpoint(result);
+    if (collected.length > 10000) break;
   }
-  throw new PteroError('Node tidak memiliki allocation kosong.', 409);
+  return collected;
+}
+
+function isFreeAllocation(allocation) {
+  if (allocation.assigned === true) return false;
+  return allocation.assigned === false || allocation.server_id === null;
+}
+
+async function firstFreeAllocationOnNode(nodeId) {
+  const allocations = await listApplicationCollection(`/nodes/${encodeURIComponent(nodeId)}/allocations?per_page=100`);
+  return allocations.find(isFreeAllocation) || null;
+}
+
+async function firstAllocation() {
+  let nodeIds;
+  if (config.ptero.nodeId) {
+    // Tetap hormati node eksplisit bila admin memang mengaturnya.
+    nodeIds = [config.ptero.nodeId];
+  } else {
+    // Mode auto: cari node yang bisa dibaca key lalu pilih allocation kosong pertama.
+    let nodes;
+    try {
+      nodes = await listApplicationCollection('/nodes?per_page=100');
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        throw new PteroError('Auto-detect node memerlukan izin Application API untuk membaca Nodes dan Allocations. Berikan izin tersebut atau isi PTERO_NODE_ID manual.', error.status, error.body);
+      }
+      throw error;
+    }
+    nodeIds = nodes.map((node) => Number(node.id)).filter((id) => Number.isInteger(id) && id > 0);
+    if (!nodeIds.length) {
+      throw new PteroError('Panel tidak menampilkan node untuk auto-detect. Pastikan Application API key dapat membaca Nodes, atau isi PTERO_NODE_ID manual.', 503);
+    }
+  }
+
+  let allocationPermissionError = null;
+  for (const nodeId of nodeIds) {
+    try {
+      const allocation = await firstFreeAllocationOnNode(nodeId);
+      if (allocation) return allocation.id;
+    } catch (error) {
+      if (config.ptero.nodeId || ![403, 404].includes(error.status)) throw error;
+      if (error.status === 403) allocationPermissionError ||= error;
+    }
+  }
+
+  if (allocationPermissionError) {
+    throw new PteroError('Auto-detect menemukan node, tetapi Application API key tidak dapat membaca allocation. Berikan izin baca Allocations atau isi PTERO_NODE_ID manual.', 403, allocationPermissionError.body);
+  }
+  throw new PteroError('Tidak ada allocation kosong di node yang tersedia. Tambahkan IP:port kosong di panel Pterodactyl atau isi PTERO_NODE_ID ke node yang memiliki allocation.', 409);
 }
 
 async function updateBuild(serverId, limits) {

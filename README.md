@@ -38,7 +38,7 @@ Isi nilai berikut di `.env`:
 - `PTERO_URL`: URL panel tanpa akhiran `/api`.
 - `PTERO_PANEL_URL`: URL yang dibuka pengguna untuk masuk ke panel.
 - `PTERO_APP_KEY`: Application API key `ptla_...`; simpan hanya di backend.
-- `PTERO_NODE_ID`: node tempat aplikasi memilih allocation kosong untuk deploy.
+- `PTERO_NODE_ID`: node tempat aplikasi memilih allocation kosong untuk deploy. Boleh dikosongkan agar aplikasi mencari otomatis node yang memiliki allocation kosong; mode ini memerlukan izin Application API untuk membaca Nodes dan Allocations.
 - `PTERO_EGG_ID` dan `PTERO_ALLOWED_EGGS`: egg default dan daftar ID egg yang boleh dipilih, dipisahkan koma.
 - **Auto-detect runtime**: bila `PTERO_ALLOWED_EGGS` dikosongkan, aplikasi memindai **semua egg di panel** dan mengelompokkannya per runtime (Node.js, Python, Bun, Go, Java, PHP, dll). User memilih runtime saat create server dan dapat mengganti runtime kapan saja setelah server dibuat (konfigurasi startup diganti lalu reinstall). Isi `PTERO_ALLOWED_EGGS` hanya bila ingin membatasi pilihan.
 - `PTERO_MEMORY_LIMIT`, `PTERO_CPU_LIMIT`, `PTERO_DISK_LIMIT`, serta batas lainnya: kapasitas awal server.
