@@ -3,7 +3,7 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { csrf: '', config: null, user: null, dashboard: null, authMode: 'login', adLoaded: false, activeSection: 'overview', activeServer: null, activeTicketId: null, ticketPollTimer: null, tickets: [] };
+  const state = { csrf: '', config: null, user: null, dashboard: null, authMode: 'login', adLoaded: false, activeSection: 'overview', activeServer: null, activeTicketId: null, ticketPollTimer: null, dashboardPollTimer: null, dashboardRefreshInFlight: false, dashboardLoadVersion: 0, dashboardRendered: false, tickets: [] };
   const DEVICE_KEY = 'zapplink_device_token';
   function deviceToken() {
     try {
@@ -462,16 +462,140 @@
     </article>`;
   }
 
+  const dashboardSections = new Set(['overview', 'servers', 'wallet', 'payments', 'support', 'settings']);
+  const preserveDashboardChildren = new Set(['ad-slot', 'settings-container', 'user-ticket-inbox', 'user-ticket-chat']);
+
+  function sectionFromLocation() {
+    const section = String(location.hash || '').slice(1);
+    return dashboardSections.has(section) ? section : 'overview';
+  }
+
+  function switchDashboardSection(section, { push = false, scroll = true, closeMenu = true } = {}) {
+    if (!dashboardSections.has(section)) section = 'overview';
+    state.activeSection = section;
+    const dashboard = $('#dashboard-view .dashboard-main');
+    if (dashboard) {
+      $$('[data-dashboard-page]', dashboard).forEach((page) => { page.hidden = page.id !== section; });
+      $$('.sidebar-nav [data-scroll]').forEach((button) => {
+        const active = button.dataset.scroll === section;
+        button.classList.toggle('active', active);
+        if (active) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+      const nav = $('#dashboard-nav-links');
+      if (closeMenu && nav && window.matchMedia('(max-width: 900px)').matches) {
+        nav.closest('.dashboard-sidebar')?.classList.remove('nav-open');
+        const toggle = $('.dashboard-nav-toggle');
+        if (toggle) toggle.setAttribute('aria-expanded', 'false');
+      }
+    }
+    document.body.dataset.dashboardSection = section;
+    if (push && /^\/dashboard\/?$/.test(location.pathname)) history.pushState({ dashboardSection: section }, '', `/dashboard#${section}`);
+    if (scroll) window.scrollTo(0, 0);
+  }
+
+  function syncFormValue(current, value) {
+    if (current instanceof HTMLInputElement) {
+      if (current.type !== 'file') current.value = value.value;
+      current.checked = value.checked;
+    } else if (current instanceof HTMLTextAreaElement) current.value = value.value;
+    else if (current instanceof HTMLSelectElement && [...current.options].some((option) => option.value === value.value)) current.value = value.value;
+    else if (current instanceof HTMLDetailsElement) current.open = value.open;
+  }
+
+  function morphNode(current, next) {
+    if (!current || !next || current.nodeType !== next.nodeType || (current.nodeType === 1 && current.tagName !== next.tagName)) {
+      const replacement = next.cloneNode(true);
+      current?.replaceWith(replacement);
+      return replacement;
+    }
+    if (current.nodeType === Node.TEXT_NODE || current.nodeType === Node.COMMENT_NODE) {
+      if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
+      return current;
+    }
+    if (current.nodeType !== Node.ELEMENT_NODE) return current;
+    if (preserveDashboardChildren.has(current.id)) return current;
+
+    const formValue = current instanceof HTMLInputElement && current.type !== 'file'
+      ? { value: current.value, checked: current.checked }
+      : current instanceof HTMLTextAreaElement || current instanceof HTMLSelectElement
+        ? { value: current.value }
+        : current instanceof HTMLDetailsElement ? { open: current.open } : null;
+    const scrollTop = current.scrollTop;
+    const attributes = new Set([...current.attributes].map((attribute) => attribute.name));
+    for (const attribute of [...next.attributes]) {
+      if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
+      attributes.delete(attribute.name);
+    }
+    for (const name of attributes) current.removeAttribute(name);
+
+    morphChildren(current, next);
+    if (formValue) syncFormValue(current, formValue);
+    if (scrollTop) current.scrollTop = scrollTop;
+    return current;
+  }
+
+  function morphChildren(currentParent, nextParent) {
+    const nextNodes = [...nextParent.childNodes];
+    const count = Math.max(currentParent.childNodes.length, nextNodes.length);
+    for (let index = 0; index < count; index += 1) {
+      const current = currentParent.childNodes[index];
+      const next = nextNodes[index];
+      if (!next) { current?.remove(); continue; }
+      if (!current) { currentParent.append(next.cloneNode(true)); continue; }
+      morphNode(current, next);
+    }
+  }
+
+  function morphHtml(target, html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    morphChildren(target, template.content);
+  }
+
+  async function refreshDashboardData() {
+    if (state.dashboardRefreshInFlight || !state.user || !state.dashboard || state.activeServer || document.visibilityState !== 'visible' || !/^\/dashboard\/?$/.test(location.pathname)) return;
+    state.dashboardRefreshInFlight = true;
+    const loadVersion = state.dashboardLoadVersion;
+    try {
+      const data = await api('/api/dashboard');
+      if (!state.user || state.activeServer || loadVersion !== state.dashboardLoadVersion || document.visibilityState !== 'visible' || !/^\/dashboard\/?$/.test(location.pathname)) return;
+      const cached = state.dashboard;
+      state.dashboard = {
+        ...data,
+        eggs: cached.eggs || [], runtimes: cached.runtimes || [], autoDetect: cached.autoDetect,
+        catalog: cached.catalog || [], paymentCatalog: cached.paymentCatalog || [], staticLoaded: true
+      };
+      state.tickets = data.tickets || state.tickets;
+      state.user = { ...state.user, ...data.user };
+      applyTheme(state.user);
+      setAdminVisibility(state.user);
+      renderDashboard(data);
+      installAd(data.user);
+    } catch (error) {
+      if (error.code === 'ACCOUNT_SUSPENDED') await loadDashboard();
+    } finally {
+      state.dashboardRefreshInFlight = false;
+    }
+  }
+
   async function loadDashboard() {
     if (!state.user) return;
+    state.dashboardLoadVersion += 1;
     if (state.ticketPollTimer) { clearInterval(state.ticketPollTimer); state.ticketPollTimer = null; }
     if (window.Zapp?.control?.close) window.Zapp.control.close();
     state.activeServer = null;
+    state.activeSection = sectionFromLocation();
     try {
+      const cached = state.dashboard;
+      const staticLoaded = Boolean(cached?.staticLoaded);
       const [data, eggsResult, catalogResult, paymentCatalog] = await Promise.all([
-        api('/api/dashboard'), api('/api/eggs').catch(() => ({ eggs: [] })), api('/api/redemptions/catalog'), api('/api/payments/catalog')
+        api('/api/dashboard'),
+        staticLoaded ? Promise.resolve({ eggs: cached.eggs, runtimes: cached.runtimes, autoDetect: cached.autoDetect }) : api('/api/eggs').catch(() => ({ eggs: [] })),
+        staticLoaded ? Promise.resolve({ items: cached.catalog }) : api('/api/redemptions/catalog'),
+        staticLoaded ? Promise.resolve({ items: cached.paymentCatalog }) : api('/api/payments/catalog')
       ]);
-      state.dashboard = data;
+      state.dashboard = { ...data, staticLoaded: true };
       state.dashboard.eggs = eggsResult.eggs || [];
       state.dashboard.runtimes = eggsResult.runtimes || [];
       state.dashboard.autoDetect = Boolean(eggsResult.autoDetect);
@@ -493,6 +617,7 @@
         if (!state.user || document.visibilityState !== 'visible' || !/^\/dashboard\/?$/.test(location.pathname)) return;
         refreshUserTickets().catch(() => {});
       }, 7000);
+      if (!state.dashboardPollTimer) state.dashboardPollTimer = setInterval(() => refreshDashboardData().catch(() => {}), 12000);
       maybeTerms(data.user);
       installAd(data.user);
       scheduleAdblockProbe();
@@ -607,61 +732,69 @@
     const redemptionOptions = state.dashboard.catalog.map((item) => `<div class="redeem-option"><strong>${esc(item.label)}</strong><span>${item.cost} ${esc(state.config.coinName)}</span><button class="mini-button" data-action="redeem" data-item="${esc(item.key)}">Tukarkan</button></div>`).join('');
     const panelConnected = state.config.panelConnected;
     const showAccountForm = !user.email || !user.has_password;
-    $('#dashboard-view').innerHTML = `
+    const firstRender = !state.dashboardRendered;
+    const needsDashboardShell = !$('.dashboard-page', $('#dashboard-view'));
+    const mobileNavOpen = Boolean($('.dashboard-sidebar')?.classList.contains('nav-open'));
+    const dashboardMarkup = `
       <div class="dashboard-page">
-        <aside class="dashboard-sidebar"><div class="sidebar-user"><div class="avatar-block avatar-profile">${user.avatar?.url ? `<img src="${esc(user.avatar.url)}" alt="Foto profil" referrerpolicy="no-referrer">` : esc(user.username.slice(0, 1))}</div><div><strong>${esc(user.profile?.display_name || user.username)}</strong><span>${esc(user.role === 'admin' ? 'Administrator' : user.email || 'Akun Telegram')}</span></div></div>
-          <nav class="sidebar-nav" aria-label="Navigasi dashboard"><button class="active" data-scroll="overview"><i class="fa-solid fa-table-columns"></i> Ringkasan</button><button data-scroll="servers"><i class="fa-solid fa-server"></i> Server</button><button data-scroll="wallet"><i class="fa-solid fa-coins"></i> ZapCoin</button><button data-scroll="payments"><i class="fa-solid fa-receipt"></i> Pembayaran</button><button data-scroll="support"><i class="fa-solid fa-life-ring"></i> Bantuan</button><button data-scroll="settings"><i class="fa-solid fa-gear"></i> Pengaturan</button></nav>
-          <div class="sidebar-bottom"><button data-action="panel-reset"><i class="fa-solid fa-key"></i> Reset password panel</button>${user.role === 'admin' ? '<a class="sidebar-admin" href="/admin">Buka dashboard admin →</a>' : ''}<button data-action="logout"><i class="fa-solid fa-arrow-right-from-bracket"></i> Keluar</button></div>
+        <aside class="dashboard-sidebar" aria-label="Navigasi dashboard">
+          <div class="sidebar-user"><div class="avatar-block avatar-profile">${user.avatar?.url ? `<img src="${esc(user.avatar.url)}" alt="Foto profil" referrerpolicy="no-referrer">` : esc(user.username.slice(0, 1))}</div><div><strong>${esc(user.profile?.display_name || user.username)}</strong><span>${esc(user.role === 'admin' ? 'Administrator' : user.email || 'Akun Telegram')}</span></div></div>
+          <nav class="sidebar-nav" id="dashboard-nav-links" aria-label="Halaman dashboard"><button data-scroll="overview"><i class="fa-solid fa-table-columns"></i><span>Ringkasan</span></button><button data-scroll="servers"><i class="fa-solid fa-server"></i><span>Server</span></button><button data-scroll="wallet"><i class="fa-solid fa-coins"></i><span>ZapCoin</span></button><button data-scroll="payments"><i class="fa-solid fa-receipt"></i><span>Pembayaran</span></button><button data-scroll="support"><i class="fa-solid fa-life-ring"></i><span>Bantuan</span></button><button data-scroll="settings"><i class="fa-solid fa-gear"></i><span>Pengaturan</span></button></nav>
+          <div class="dashboard-navbar-tools"><div class="dashboard-coin-balance" aria-live="polite"><i class="fa-solid fa-coins"></i><span><small>Saldo ${esc(state.config.coinName)}</small><strong data-dashboard-coin-balance>${Number(user.coins).toLocaleString('id-ID')}</strong></span></div><button class="dashboard-nav-toggle" type="button" aria-controls="dashboard-nav-links" aria-expanded="false"><i class="fa-solid fa-bars"></i><span>Menu</span></button><div class="sidebar-bottom"><button data-action="panel-reset"><i class="fa-solid fa-key"></i><span>Reset password panel</span></button>${user.role === 'admin' ? '<a class="sidebar-admin" href="/admin"><i class="fa-solid fa-shield-halved"></i><span>Admin</span></a>' : ''}<button data-action="logout"><i class="fa-solid fa-arrow-right-from-bracket"></i><span>Keluar</span></button></div></div>
         </aside>
         <div class="dashboard-main">
-          <section id="overview"><div class="dashboard-header"><div><p>AKUN / RINGKASAN</p><h1>Halo, ${esc(user.username)}.</h1></div><div class="dashboard-header-actions"><a class="button button-outline" href="/" title="Kembali ke beranda">Beranda</a>${state.config.panelUrl ? `<a class="button button-dark" href="${esc(state.config.panelUrl)}" target="_blank" rel="noopener">Buka panel <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}</div></div>
+          <section id="overview" data-dashboard-page><div class="dashboard-header"><div><p>AKUN / RINGKASAN</p><h1>Halo, ${esc(user.username)}.</h1></div><div class="dashboard-header-actions"><a class="button button-outline" href="/" title="Kembali ke beranda">Beranda</a>${state.config.panelUrl ? `<a class="button button-dark" href="${esc(state.config.panelUrl)}" target="_blank" rel="noopener">Buka panel <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}</div></div>
             <div class="stats-grid"><article class="stat-card"><span class="stat-label">Saldo ${esc(state.config.coinName)} <i class="fa-solid fa-coins"></i></span><strong>${Number(user.coins).toLocaleString('id-ID')}</strong></article><article class="stat-card"><span class="stat-label">Slot deploy <i class="fa-solid fa-server"></i></span><strong>${slots.used}<small> / ${slots.total}</small></strong></article><article class="stat-card"><span class="stat-label">Paket <i class="fa-solid fa-box"></i></span><strong class="stat-plan">${esc(planName)}</strong></article><article class="stat-card"><span class="stat-label">Sisa masa aktif <i class="fa-regular fa-clock"></i></span><strong class="stat-plan">${esc(planDaysLabel)}</strong></article><article class="stat-card"><span class="stat-label">Streak hari ini <i class="fa-regular fa-calendar-check"></i></span><strong>${attendance.streak_day || 0}<small> / 7</small></strong></article></div>
             ${missingServers.map((server) => `<div class="notice notice-danger"><i class="fa-solid fa-triangle-exclamation"></i><div>Server <strong>${esc(server.name)}</strong> tidak ditemukan di panel setelah restore. Server akan dibersihkan pada ${esc(formatDate(server.missing_delete_at))}. Kamu bisa menghapusnya sekarang dari bagian Server.</div></div>`).join('')}
           </section>
-          <section class="dashboard-section" id="servers"><div class="dashboard-section-head"><div><h2>Server milikmu</h2><p>Kepemilikan diperiksa pada backend untuk setiap tindakan.</p></div><span class="status-badge ${panelConnected ? '' : 'status-warn'}">${panelConnected ? 'PANEL TERHUBUNG' : 'PANEL BELUM DIATUR'}</span></div>
+          <section class="dashboard-section" id="servers" data-dashboard-page><div class="dashboard-section-head"><div><h2>Server milikmu</h2><p>Kepemilikan diperiksa pada backend untuk setiap tindakan.</p></div><span class="status-badge ${panelConnected ? '' : 'status-warn'}">${panelConnected ? 'PANEL TERHUBUNG' : 'PANEL BELUM DIATUR'}</span></div>
             ${panelConnected ? `<form class="dashboard-form deploy-form" data-form="create-server"><div class="deploy-head"><div><label>Nama server<input name="name" maxlength="100" placeholder="Contoh: server-komunitas" required></label></div><div><label>Runtime yang dipakai<select name="eggId" required>${deployRuntimeOptions}</select></label></div></div><div class="runtime-detect-row"><span class="small-muted"><i class="fa-solid fa-magnifying-glass"></i> ${state.dashboard.autoDetect ? 'Terdeteksi otomatis dari panel' : 'Dibatasi admin'} · pilih runtime lalu deploy:</span>${deployRuntimeChips}</div><button class="button button-dark" type="submit" ${!eggs.length || slots.used >= slots.total ? 'disabled' : ''}>Deploy server <i class="fa-solid fa-plus"></i></button>${slots.used >= slots.total ? '<small>Slot penuh. Tukarkan ZapCoin atau aktifkan tambahan slot.</small>' : ''}</form>` : '<div class="empty-state">Admin perlu mengisi konfigurasi Pterodactyl di file .env sebelum deploy diaktifkan.</div>'}
             <div class="server-grid">${serverCards}</div>
           </section>
           ${!adFree ? `<section class="ad-container" id="ad-slot"><div class="ad-label">IKLAN</div>${state.config.ads.scriptUrl ? '' : '<span class="small-muted">Slot iklan Free · Adsterra belum dikonfigurasi</span>'}</section>` : ''}
-          <section class="dashboard-section" id="wallet"><div class="dashboard-section-head"><div><h2>ZapCoin</h2><p>Saldo aman saat streak terputus. Semua perubahan dicatat.</p></div><span class="status-badge">${Number(user.coins)} ${esc(state.config.coinName)}</span></div>
+          <section class="dashboard-section" id="wallet" data-dashboard-page><div class="dashboard-section-head"><div><h2>ZapCoin</h2><p>Saldo aman saat streak terputus. Semua perubahan dicatat.</p></div><span class="status-badge">${Number(user.coins)} ${esc(state.config.coinName)}</span></div>
             <div class="split-grid"><div class="panel-box"><h3>Absensi harian</h3><p>${claimedToday ? `Hari ke-${attendance.streak_day || 0} dari 7 sudah dicatat.` : `Klaim hari ke-${nextStreak}; bonus ${(nextStreak - 1) * 5}% dibulatkan ke koin utuh.`}</p><div class="attendance-box"><div><strong>${claimedToday ? 'Sudah diklaim hari ini' : 'Klaim hari ini'}</strong><span>${claimedToday ? 'Besok kembali untuk menjaga streak.' : 'Streak yang terputus mulai lagi dari hari pertama.'}</span><div class="streak-dots">${Array.from({ length: 7 }, (_, i) => `<span class="${i < (attendance.streak_day || 0) ? 'on' : ''}"></span>`).join('')}</div></div><button class="button button-dark" data-action="attendance" ${claimedToday ? 'disabled' : ''}>${claimedToday ? 'Selesai' : `Klaim +${claimAmount}`}</button></div></div>
               <div class="panel-box"><h3>Ajak teman</h3><p>Kamu dan temanmu mendapat 5 koin setelah akun baru login pertama.</p><div class="referral-field"><input readonly value="${esc(data.referralLink)}" id="referral-link"><button class="mini-button" data-action="copy-referral">Salin</button></div><p class="small-muted" style="margin:8px 0 0">Kode: ${esc(user.referral_code)} · ${data.referralStats.total} undangan · ${data.referralStats.rewarded} hadiah sudah dicatat</p></div></div>
             <div class="panel-box" style="margin-top:14px"><h3>Tukar saldo</h3><p>Peningkatan spesifikasi disinkronkan ke panel sebelum saldo dipotong permanen. Jika panel menolak, saldo dikembalikan.</p>${data.servers.length ? `<label class="form-label">Server untuk peningkatan<select class="field" id="redeem-server">${data.servers.filter((s) => !['missing','missing_grace_period'].includes(s.status)).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>` : '<p class="small-muted">Deploy server sebelum menukar upgrade spesifikasi.</p>'}<div class="redemption-grid" style="margin-top:10px">${redemptionOptions}</div></div>
             <div class="split-grid" style="margin-top:14px"><div class="panel-box"><h3>Riwayat saldo</h3><div class="history-list">${ledger}</div></div><div class="panel-box"><h3>Akun panel</h3>${user.ptero_user_id ? `<p>Username panel: <strong>${esc(user.ptero_username)}</strong></p><button class="mini-button" data-action="panel-reset">Buat password panel baru</button><p class="small-muted">Password hanya ditampilkan sekali setelah reset.</p>` : '<p>Akun panel dibuat saat deploy server pertama.</p>'}</div></div>
           </section>
-          <section class="dashboard-section" id="payments"><div class="dashboard-section-head"><div><h2>Paket &amp; Pembayaran</h2><p>Bandingkan paket, perpanjang, atau upgrade lewat QRIS dinamis.</p></div><span class="status-badge ${planPaid ? '' : 'status-warn'}">${esc(subscription)}</span></div>
+          <section class="dashboard-section" id="payments" data-dashboard-page><div class="dashboard-section-head"><div><h2>Paket &amp; Pembayaran</h2><p>Bandingkan paket, perpanjang, atau upgrade lewat QRIS dinamis.</p></div><span class="status-badge ${planPaid ? '' : 'status-warn'}">${esc(subscription)}</span></div>
             ${planBanner}
             <div class="split-grid" style="grid-template-columns:1fr;"><div class="panel-box"><h3>Pilih atau upgrade paket</h3><p>Paket berbayar menaikkan CPU, RAM, disk, slot deploy, dan menyembunyikan iklan selama masa aktif. Perubahan limit server disinkronkan ke panel.</p><div class="plan-cards">${planCards || '<div class="empty-state">Belum ada paket berbayar yang dikonfigurasi admin.</div>'}</div></div></div>
             <div class="split-grid" style="margin-top:14px"><div class="panel-box"><h3>Upgrade server via QRIS</h3><p>Upgrade manual khusus server diterapkan setelah pembayaran disetujui.</p><form class="dashboard-form" data-form="payment-request"><label>Produk<select name="kind" id="payment-kind">${state.dashboard.paymentCatalog.filter((item) => !String(item.key).startsWith('plan:')).map((item) => `<option value="${esc(item.key)}" data-needs-server="${item.needsServer}">${esc(item.label)} · ${esc(formatMoney(item.priceIdr))}</option>`).join('')}</select></label><label id="payment-server-wrap">Server tujuan<select class="field" name="serverId">${data.servers.filter((server) => !['missing','missing_grace_period'].includes(server.status)).map((server) => `<option value="${server.id}">${esc(server.name)}</option>`).join('')}</select></label><button class="button button-dark" type="submit">Buat tagihan QRIS <i class="fa-solid fa-arrow-right"></i></button></form></div><div class="panel-box"><h3>Riwayat tagihan &amp; paket</h3>${payments}<div style="margin-top:10px">${planHistoryRows}</div></div></div>
           </section>
-          <section class="dashboard-section" id="support"><div class="dashboard-section-head"><div><h2>Bantuan</h2><p>Kendala server, migrasi egg, dan verifikasi pembayaran.</p></div></div>
+          <section class="dashboard-section" id="support" data-dashboard-page><div class="dashboard-section-head"><div><h2>Bantuan</h2><p>Kendala server, migrasi egg, dan verifikasi pembayaran.</p></div></div>
             <div class="ticket-layout">
               <div class="panel-box ticket-create-panel"><h3>Mulai percakapan</h3><p>Buat tiket sekali, lalu lanjutkan chat dengan admin di ruang percakapan.</p><form class="dashboard-form" data-form="ticket"><label>Kategori<select name="category"><option value="support">Pertanyaan umum</option><option value="technical">Kendala teknis</option><option value="payment">Pembayaran</option><option value="egg_migration">Migrasi egg</option></select></label><label>Subjek<input name="subject" required minlength="4" maxlength="120" placeholder="Contoh: server tidak bisa dinyalakan"></label><label>Pesan awal<textarea name="message" required minlength="10" maxlength="4000" placeholder="Jelaskan kendalanya agar admin bisa membantu."></textarea></label><label class="ticket-file-label"><span><i class="fa-solid fa-paperclip"></i> Lampirkan gambar (opsional)</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp"></label><small class="small-muted">JPG, PNG, atau WebP · maksimal 6 MB</small><button class="button button-dark" type="submit">Kirim tiket</button></form></div>
               <div class="ticket-room"><div class="panel-box ticket-inbox-panel"><div class="ticket-panel-title"><div><h3>Tiket dan percakapan</h3><p>Pilih tiket untuk melihat balasan atau mengirim pesan baru.</p></div></div><div class="ticket-inbox" id="user-ticket-inbox"></div></div><section class="ticket-chat" id="user-ticket-chat"><div class="ticket-chat-empty"><i class="fa-regular fa-comments"></i><strong>Pilih tiket untuk mulai chat</strong><span>Pesan dan lampiran gambar akan tampil di sini.</span></div></section></div>
             </div>
           </section>
-          <section class="dashboard-section" id="settings"><div class="dashboard-section-head"><div><h2>Pengaturan akun</h2><p>Profil, foto profil, tampilan, notifikasi, privasi, keamanan, dan verifikasi klaim.</p></div></div>
+          <section class="dashboard-section" id="settings" data-dashboard-page><div class="dashboard-section-head"><div><h2>Pengaturan akun</h2><p>Profil, foto profil, tampilan, notifikasi, privasi, keamanan, dan verifikasi klaim.</p></div></div>
             <div id="settings-container"><div class="empty-state">Membuka pengaturan…</div></div>
           </section>
         </div>
       </div>`;
-    $$('.sidebar-nav button', $('#dashboard-view')).forEach((button) => button.addEventListener('click', () => {
-      $$('.sidebar-nav button', $('#dashboard-view')).forEach((item) => item.classList.toggle('active', item === button));
-      document.getElementById(button.dataset.scroll)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }));
-    const paymentKind = $('#payment-kind');
-    if (paymentKind) {
-      const toggleTarget = () => { $('#payment-server-wrap').hidden = paymentKind.selectedOptions[0]?.dataset.needsServer !== 'true'; };
-      paymentKind.addEventListener('change', toggleTarget); toggleTarget();
+    if (needsDashboardShell) $('#dashboard-view').innerHTML = dashboardMarkup;
+    else {
+      morphHtml($('#dashboard-view'), dashboardMarkup);
+      if (mobileNavOpen && window.matchMedia('(max-width: 620px)').matches) {
+        $('.dashboard-sidebar')?.classList.add('nav-open');
+        $('.dashboard-nav-toggle')?.setAttribute('aria-expanded', 'true');
+      }
     }
-    if (window.Motion?.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    state.dashboardRendered = true;
+    switchDashboardSection(state.activeSection, { scroll: false, closeMenu: false });
+    const paymentKind = $('#payment-kind');
+    if (paymentKind) $('#payment-server-wrap').hidden = paymentKind.selectedOptions[0]?.dataset.needsServer !== 'true';
+    if (firstRender && window.Motion?.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const cards = $$('.stat-card, .server-card, .panel-box', $('#dashboard-view'));
       cards.forEach((card, index) => window.Motion.animate(card, { opacity: [0, 1], y: [8, 0] }, { duration: 0.28, delay: Math.min(index * 0.025, 0.2), ease: 'easeOut' }));
     }
     // Muat modul Pengaturan lengkap (profil, avatar, tampilan, notifikasi, dsb).
     const settingsContainer = $('#settings-container');
-    if (settingsContainer && window.Zapp?.openProfileSettings) {
-      window.Zapp.openProfileSettings(settingsContainer, 'profile').catch((error) => { settingsContainer.innerHTML = `<div class="notice notice-danger">${esc(error.message)}</div>`; });
+    if (settingsContainer && window.Zapp?.openProfileSettings && !settingsContainer.dataset.mounted) {
+      settingsContainer.dataset.mounted = 'true';
+      window.Zapp.openProfileSettings(settingsContainer, 'profile').catch((error) => { delete settingsContainer.dataset.mounted; settingsContainer.innerHTML = `<div class="notice notice-danger">${esc(error.message)}</div>`; });
     }
   }
 
@@ -669,7 +802,7 @@
     const inbox = $('#user-ticket-inbox');
     if (!inbox) return;
     state.tickets = tickets || [];
-    inbox.innerHTML = state.tickets.length ? state.tickets.map((ticket) => {
+    const inboxHtml = state.tickets.length ? state.tickets.map((ticket) => {
       const active = Number(ticket.id) === Number(state.activeTicketId);
       const status = ticket.status === 'closed' ? 'Selesai' : ticket.claimed_by_username ? 'Sedang ditangani' : 'Menunggu admin';
       const statusClass = ticket.status === 'closed' ? '' : 'status-warn';
@@ -681,6 +814,7 @@
         <small>${ticket.claimed_by_username ? `Admin ${esc(ticket.claimed_by_username)} menangani tiket ini` : `${Number(ticket.message_count || 0)} pesan`}</small>
       </button>`;
     }).join('') : '<div class="empty-state">Belum ada tiket. Buat tiket untuk mulai berbicara dengan admin.</div>';
+    morphHtml(inbox, inboxHtml);
   }
 
   async function loadUserTicketThread(ticketId, { scrollToBottom = true } = {}) {
@@ -688,21 +822,24 @@
     if (!pane) return;
     state.activeTicketId = Number(ticketId);
     renderUserTicketInbox();
-    pane.innerHTML = '<div class="ticket-chat-empty"><i class="fa-solid fa-spinner fa-spin"></i><strong>Memuat percakapan…</strong></div>';
+    if (Number(pane.dataset.ticketId) !== Number(ticketId) || !pane.querySelector('.ticket-chat-head')) {
+      morphHtml(pane, '<div class="ticket-chat-empty"><i class="fa-solid fa-spinner fa-spin"></i><strong>Memuat percakapan...</strong></div>');
+    }
     const result = await api(`/api/tickets/${encodeURIComponent(ticketId)}/messages`);
     const ticket = result.ticket;
     const status = ticket.status === 'closed' ? 'Selesai' : (state.tickets.find((item) => Number(item.id) === Number(ticket.id))?.claimed_by_username ? `Ditangani ${state.tickets.find((item) => Number(item.id) === Number(ticket.id)).claimed_by_username}` : 'Menunggu admin');
-    const note = ticket.status === 'closed' ? '<div class="ticket-closed-note">Tiket ini sudah ditutup. Kirim pesan baru jika masih perlu bantuan; tiket akan dibuka kembali otomatis.</div>' : '';
+    const note = `<div class="ticket-closed-note" ${ticket.status === 'closed' ? '' : 'hidden'}>Tiket ini sudah ditutup. Kirim pesan baru jika masih perlu bantuan; tiket akan dibuka kembali otomatis.</div>`;
     const messages = result.messages.map((message) => {
       const mine = Number(message.senderId) === Number(state.user.id);
-      const image = message.imageUrl ? `<a class="ticket-image-link" href="${esc(message.imageUrl)}" target="_blank" rel="noopener"><img src="${esc(message.imageUrl)}" alt="Lampiran percakapan" loading="lazy"></a>` : '';
+      const image = message.imageUrl ? `<a class="ticket-image-link" href="${esc(message.imageUrl)}" target="_blank" rel="noopener"><img src="${esc(message.imageUrl)}" alt="Lampiran percakapan" loading="lazy"></a>` : '<a class="ticket-image-link" hidden><img alt="Lampiran percakapan"></a>';
       const sender = message.senderRole === 'admin'
         ? (message.senderName === 'Admin' ? 'Admin' : `Admin ${message.senderName}`)
         : message.senderName;
-      return `<article class="ticket-message ${mine ? 'mine' : 'theirs'}"><div class="ticket-message-meta"><strong>${mine ? 'Kamu' : esc(sender)}</strong><time>${esc(formatDate(message.createdAt, true))}</time></div>${message.message ? `<p>${esc(message.message)}</p>` : ''}${image}</article>`;
+      return `<article class="ticket-message ${mine ? 'mine' : 'theirs'}"><div class="ticket-message-meta"><strong>${mine ? 'Kamu' : esc(sender)}</strong><time>${esc(formatDate(message.createdAt, true))}</time></div><p ${message.message ? '' : 'hidden'}>${esc(message.message || '')}</p>${image}</article>`;
     }).join('') || '<div class="empty-state">Belum ada pesan di percakapan ini.</div>';
-    pane.innerHTML = `<header class="ticket-chat-head"><div><p>PERCAKAPAN TIKET #${Number(ticket.id)}</p><h3>${esc(ticket.subject)}</h3></div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${esc(status)}</span></header>${note}<div class="ticket-chat-messages" id="user-ticket-messages">${messages}</div>
-      <form class="ticket-chat-composer" data-form="ticket-message" data-ticket-id="${Number(ticket.id)}"><textarea name="message" maxlength="4000" placeholder="Tulis pesan ke admin…"></textarea><div class="ticket-composer-actions"><label class="ticket-attach-button"><i class="fa-solid fa-paperclip"></i> Gambar<input type="file" name="image" accept="image/jpeg,image/png,image/webp"></label><small>JPG, PNG, WebP · maks. 6 MB</small><button class="button button-dark button-small" type="submit">Kirim <i class="fa-solid fa-arrow-up"></i></button></div></form>`;
+    pane.dataset.ticketId = String(ticket.id);
+    morphHtml(pane, `<header class="ticket-chat-head"><div><p>PERCAKAPAN TIKET #${Number(ticket.id)}</p><h3>${esc(ticket.subject)}</h3></div><span class="status-badge ${ticket.status === 'closed' ? '' : 'status-warn'}">${esc(status)}</span></header>${note}<div class="ticket-chat-messages" id="user-ticket-messages">${messages}</div>
+      <form class="ticket-chat-composer" data-form="ticket-message" data-ticket-id="${Number(ticket.id)}"><textarea name="message" maxlength="4000" placeholder="Tulis pesan ke admin…"></textarea><div class="ticket-composer-actions"><label class="ticket-attach-button"><i class="fa-solid fa-paperclip"></i> Gambar<input type="file" name="image" accept="image/jpeg,image/png,image/webp"></label><small>JPG, PNG, WebP · maks. 6 MB</small><button class="button button-dark button-small" type="submit">Kirim <i class="fa-solid fa-arrow-up"></i></button></div></form>`);
     if (scrollToBottom) {
       const messagesPane = $('#user-ticket-messages');
       if (messagesPane) messagesPane.scrollTop = messagesPane.scrollHeight;
@@ -728,6 +865,19 @@
   }
 
   async function handleClick(event) {
+    const dashboardNavItem = event.target.closest('.sidebar-nav [data-scroll]');
+    if (dashboardNavItem) {
+      event.preventDefault();
+      switchDashboardSection(dashboardNavItem.dataset.scroll, { push: true });
+      return;
+    }
+    const dashboardNavToggle = event.target.closest('.dashboard-nav-toggle');
+    if (dashboardNavToggle) {
+      const sidebar = dashboardNavToggle.closest('.dashboard-sidebar');
+      const open = sidebar?.classList.toggle('nav-open') || false;
+      dashboardNavToggle.setAttribute('aria-expanded', String(open));
+      return;
+    }
     const open = event.target.closest('[data-open-auth]');
     if (open) return openAuth(open.dataset.openAuth);
     if (event.target.closest('[data-close-dialog]')) { authDialog.close(); return; }
@@ -757,6 +907,8 @@
         state.user = null;
         if (state.ticketPollTimer) clearInterval(state.ticketPollTimer);
         state.ticketPollTimer = null;
+        if (state.dashboardPollTimer) clearInterval(state.dashboardPollTimer);
+        state.dashboardPollTimer = null;
         state.activeTicketId = null;
         location.assign('/');
         return;
@@ -913,6 +1065,11 @@
 
   document.addEventListener('click', handleClick);
   document.addEventListener('submit', handleSubmit);
+  const syncDashboardLocation = () => {
+    if (state.user && /^\/dashboard\/?$/.test(location.pathname) && $('.dashboard-page')) switchDashboardSection(sectionFromLocation(), { scroll: false });
+  };
+  window.addEventListener('popstate', syncDashboardLocation);
+  window.addEventListener('hashchange', syncDashboardLocation);
   document.addEventListener('change', (event) => {
     if (event.target.id === 'payment-kind') $('#payment-server-wrap').hidden = event.target.selectedOptions[0]?.dataset.needsServer !== 'true';
   });

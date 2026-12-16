@@ -868,3 +868,64 @@ html[data-theme="dark"] .ticket-message p,
 html[data-theme="dark"] .ticket-inbox-preview,
 html[data-theme="dark"] .ticket-file-label > span { color: #d3ddd5; }
 html[data-theme="dark"] .ticket-closed-note { border-color: #645638; background: #3a3322; color: #e5d4a0; }
+
+/* Dashboard SPA navbar, page views, and compact mobile navigation */
+.dashboard-route .dashboard-page { display: block; width: min(1320px, 94vw); min-height: 82vh; margin: 18px auto 60px; }
+.dashboard-route .dashboard-sidebar { position: sticky; top: 66px; z-index: 55; display: flex; align-items: center; gap: 12px; width: 100%; margin: 0 auto 18px; padding: 9px 12px; border: 1.5px solid var(--line); background: #e7e4d9; box-shadow: var(--shadow-small); }
+.dashboard-route .sidebar-user { display: flex; flex: 0 0 160px; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; }
+.dashboard-route .sidebar-user > div:last-child { min-width: 0; }
+.dashboard-route .sidebar-user strong { max-width: 132px; }
+.dashboard-route .sidebar-user span { display: block; max-width: 135px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dashboard-route .avatar-block { width: 34px; height: 34px; flex: 0 0 auto; margin: 0; }
+.dashboard-route .sidebar-nav { display: flex; flex: 1 1 auto; justify-content: center; gap: 3px; min-width: 0; padding: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.dashboard-route .sidebar-nav::-webkit-scrollbar { display: none; }
+.dashboard-route .sidebar-nav button { flex: 1 0 auto; justify-content: center; gap: 7px; min-height: 40px; padding: 0 9px; font-size: .69rem; white-space: nowrap; }
+.dashboard-route .sidebar-nav i { width: 15px; }
+.dashboard-route .dashboard-navbar-tools { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.dashboard-route .dashboard-coin-balance { display: inline-flex; align-items: center; gap: 8px; min-width: 98px; padding: 5px 9px; border: 1px solid #b1b5a8; background: #f8f6ef; }
+.dashboard-route .dashboard-coin-balance > i { color: #927616; font-size: .9rem; }
+.dashboard-route .dashboard-coin-balance span { display: grid; gap: 1px; }
+.dashboard-route .dashboard-coin-balance small { color: #727a70; font-size: .53rem; line-height: 1; white-space: nowrap; }
+.dashboard-route .dashboard-coin-balance strong { color: var(--ink); font-size: .76rem; line-height: 1.2; }
+.dashboard-route .dashboard-nav-toggle { display: none; min-height: 38px; align-items: center; justify-content: center; gap: 7px; padding: 0 10px; border: 1px solid #89948b; background: transparent; color: var(--ink); cursor: pointer; font: inherit; font-size: .7rem; font-weight: 750; }
+.dashboard-route .sidebar-bottom { display: flex; align-items: center; gap: 5px; margin: 0; padding: 0; border: 0; }
+.dashboard-route .sidebar-bottom button, .dashboard-route .sidebar-admin { display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: auto; min-height: 36px; padding: 0 7px; color: #58645b; font-size: .62rem; white-space: nowrap; }
+.dashboard-route .sidebar-admin { color: var(--accent); font-weight: 750; text-decoration: none; }
+.dashboard-route .dashboard-main > [data-dashboard-page][hidden] { display: none !important; }
+.dashboard-route[data-dashboard-section]:not([data-dashboard-section="overview"]) #ad-slot { display: none !important; }
+.dashboard-route .dashboard-main > [data-dashboard-page] { animation: none !important; }
+
+html[data-theme="dark"] .dashboard-route .dashboard-sidebar { border-color: #3a4740; background: #1b221f; }
+html[data-theme="dark"] .dashboard-route .dashboard-coin-balance { border-color: #3a4740; background: #202824; }
+html[data-theme="dark"] .dashboard-route .dashboard-coin-balance small { color: #a5b2a8; }
+html[data-theme="dark"] .dashboard-route .dashboard-nav-toggle { border-color: #526159; background: #202824; color: var(--ink); }
+
+@media (max-width: 1100px) {
+  .dashboard-route .dashboard-sidebar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; }
+  .dashboard-route .sidebar-user { grid-column: 1; grid-row: 1; }
+  .dashboard-route .dashboard-navbar-tools { grid-column: 2; grid-row: 1; justify-self: end; }
+  .dashboard-route .sidebar-nav { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
+}
+
+@media (max-width: 620px) {
+  .dashboard-route .site-header { position: sticky; top: 0; z-index: 70; min-height: 58px; height: 58px; }
+  .dashboard-route .dashboard-page { width: min(94vw, 720px); margin: 10px auto 40px; }
+  .dashboard-route .dashboard-sidebar { top: 58px; grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px; margin-bottom: 12px; padding: 8px; }
+  .dashboard-route .sidebar-user { grid-column: 1; grid-row: 1; }
+  .dashboard-route .sidebar-user strong { max-width: 34vw; font-size: .76rem; }
+  .dashboard-route .sidebar-user span { display: none; }
+  .dashboard-route .dashboard-navbar-tools { display: contents; }
+  .dashboard-route .dashboard-coin-balance { grid-column: 2; grid-row: 1; min-width: 77px; padding: 5px 7px; }
+  .dashboard-route .dashboard-coin-balance small { font-size: .48rem; }
+  .dashboard-route .dashboard-coin-balance strong { font-size: .68rem; }
+  .dashboard-route .dashboard-nav-toggle { display: inline-flex; grid-column: 3; grid-row: 1; min-height: 36px; padding: 0 8px; }
+  .dashboard-route .sidebar-nav { display: none; grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; padding: 4px 0 0; overflow: visible; }
+  .dashboard-route .dashboard-sidebar.nav-open .sidebar-nav { display: grid; }
+  .dashboard-route .sidebar-nav button { min-width: 0; min-height: 42px; gap: 5px; padding: 4px 3px; font-size: .62rem; line-height: 1.15; white-space: normal; }
+  .dashboard-route .sidebar-nav button span { overflow-wrap: anywhere; }
+  .dashboard-route .sidebar-nav i { width: auto; }
+  .dashboard-route .sidebar-bottom { display: none; grid-column: 1 / -1; grid-row: 3; justify-content: flex-end; gap: 4px; padding-top: 5px; border-top: 1px solid #b8b9ad; }
+  .dashboard-route .dashboard-sidebar.nav-open .sidebar-bottom { display: flex; }
+  .dashboard-route .sidebar-bottom button, .dashboard-route .sidebar-admin { min-height: 34px; padding: 0 6px; font-size: .58rem; }
+  .dashboard-route .dashboard-main > section[id] { scroll-margin-top: 120px; }
+}
