@@ -7,8 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "rebuild": "npm rebuild better-sqlite3",
-    "start:node-sqlite": "cross-env FORCE_NODE_SQLITE=1 node server.js"
+    "rebuild": "npm rebuild better-sqlite3"
   },
   "engines": {
     "node": ">=20.0.0"

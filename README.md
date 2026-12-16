@@ -16,6 +16,13 @@ Di Windows PowerShell, salin konfigurasi dengan `Copy-Item .env.example .env`. I
 
 Di panel hosting Node.js, atur direktori kerja ke folder proyek, versi runtime Node ke 20+, lalu gunakan `npm start` sebagai perintah startup. Pastikan panel menyediakan disk persisten dan port aplikasi dari variabel `PORT`. `better-sqlite3` adalah modul native; bila instalasi npm membangun modul dari sumber, server memerlukan compiler/build tools yang sesuai.
 
+### Kalau `better-sqlite3` gagal dimuat (mis. Node 24 / npm ignore-scripts)
+
+Error `Could not locate the bindings file ... better_sqlite3.node` berarti binary native belum terbangun. Ada dua cara:
+
+1. **Rebuild native** (disarankan bila build tools tersedia): `npm rebuild better-sqlite3` (atau `npm install` tanpa `--ignore-scripts`).
+2. **Fallback otomatis ke `node:sqlite`** — aplikasi otomatis memakai modul SQLite bawaan Node (Node ≥ 22.5, termasuk Node 24) bila `better-sqlite3` gagal dimuat. Tidak perlu compile apa pun. Paksa mode ini dengan `FORCE_NODE_SQLITE=1` di `.env`. Semua fitur (transaksi, backup, restore) berjalan sama.
+
 Untuk production, gunakan HTTPS di reverse proxy, set `NODE_ENV=production`, dan isi `APP_URL` dengan URL publik HTTPS. Buat secret sesi acak, misalnya `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`, lalu pasang hasilnya pada `SESSION_SECRET`. Jangan commit `.env`, database, atau folder `uploads/`.
 
 ### Akun admin
@@ -144,6 +151,7 @@ Backup berisi hash kata sandi dan saldo akun. Batasi akses pada file dan hapus b
 server.js                 Express app, endpoint, webhook, bot, dan admin API
 src/config.js             pembacaan konfigurasi environment
 src/db.js                 skema SQLite dan migrasi ringan
+src/sqlite.js             pembuka SQLite: better-sqlite3 + fallback node:sqlite
 src/security.js           session SQLite, CSRF, role, rate limit, captcha
 src/services/ptero.js     Application API + Client API (ruang kontrol) dan operasi server
 src/services/control.js   WebSocket console realtime, job kompres/ekstrak, buffer console
