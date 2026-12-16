@@ -308,7 +308,7 @@
       try {
         const challenge = await loadCaptcha(container, { onToken, onLoaded: bindInput });
         container._captcha = challenge;
-        if (state.config.captcha.mode !== 'turnstile') bindInput();
+        if (state.config?.captcha?.mode !== 'turnstile') bindInput();
       } catch (error) { toast(error.message, 'error'); resolve(null); return; }
       if (captchaDialog.open) captchaDialog.close();
       captchaDialog.showModal();
