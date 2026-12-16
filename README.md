@@ -83,7 +83,7 @@ Kontrak ini tidak membuat invoice dinamis pada provider tertentu. Untuk provider
 
 ## Ruang Kontrol Server (di dalam website, realtime)
 
-Semua kontrol server berada di dashboard tanpa mengalihkan user ke panel luar. Aktifkan dengan mengisi `PTERO_CLIENT_KEY` (Client API key root admin `ptlc_...`). Key dan secret hanya diproses di backend; kepemilikan `user_id <-> server_id` divalidasi ulang di SQLite pada setiap request.
+Semua kontrol server berada di dashboard tanpa mengalihkan user ke panel luar. Isi satu `PTERO_CLIENT_KEY` (Client API key root admin `ptlc_...`) di environment backend untuk melayani semua pengguna. Key ini tidak dikirim ke browser atau disisipkan ke server Pterodactyl. Setiap pengguna memiliki identitas user panel sendiri, dan server baru dibuat atas nama identitas tersebut. Sebelum setiap aksi, Zapplink memvalidasi pasangan `user_id <-> server_id` di SQLite.
 
 - **Console Realtime** — log live via WebSocket (`/ws/control`), kirim command, tombol power Start/Restart/Stop/Kill.
 - **Metrik** — Address, Uptime, CPU Load, Memory, Disk, dan Network (dari stats Wings, fallback REST polling).

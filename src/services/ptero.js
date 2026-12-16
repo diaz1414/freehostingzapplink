@@ -118,22 +118,8 @@ async function createServer({ userId, name, eggId, limits }) {
     feature_limits: config.ptero.featureLimits,
     allocation: { default: await firstAllocation() }
   };
-  // Opsional: simpan Client API key per server bila panel mengizinkan field ini
-  // (sebagian panel mendukung create server dengan api_key untuk ruang kontrol).
-  if (config.ptero.clientKey) payload.api_key = config.ptero.clientKey;
-  let result;
-  try {
-    result = await request('POST', '/servers', payload);
-  } catch (error) {
-    // Jika panel/versi menolak field api_key, ulangi tanpa field tersebut.
-    if (payload.api_key && error.body?.errors && Object.keys(error.body.errors).includes('api_key')) {
-      delete payload.api_key;
-      result = await request('POST', '/servers', payload);
-    } else {
-      throw error;
-    }
-  }
-  return attrs(result);
+  // Jangan ikutkan PTERO_CLIENT_KEY di payload server milik user.
+  return attrs(await request('POST', '/servers', payload));
 }
 
 function nextPageEndpoint(result) {
